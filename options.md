@@ -2,6 +2,14 @@
 
 Use one Claude entry point on both machines. For a new job, first narrow the choice to accounts that can do the work. Among those, pick the one with the most allowance left for the requested model. Keep the session on that account, including when Umi reopens it. This makes account selection automatic and keeps the expensive part of switching, moving a live conversation, out of the normal path.
 
+## Using the launcher
+
+In a new Mac terminal or server `agent` login shell, ordinary `claude` routes eligible jobs at launch. The initial code workspaces are the `mac`, `writing-checks` and `2026-11-22-claude-rotate` subdirectories of agent-tools. Edit `~/.config/claude-rotate/code-roots` on the relevant machine to extend them. Elsewhere, `claude --rotate-code` marks a run as code-only. Existing shells can reach the launcher as `claude-rotate`. Fully tool-free calls are eligible without a directory rule.
+
+An explicit `--chrome` or hosted connector tool request uses primary. For an unflagged workflow that needs primary inside a code workspace, set `CLAUDE_ROTATE_MODE=primary` at its entry point. The launcher reserves ten percentage points on primary and compares both accounts’ reported allowances. Explicit credentials and programs calling the native executable by absolute path retain their own authentication. Routing state is local to each machine.
+
+`claude --resume SESSION_ID` finds the account that owns a saved transcript on that machine. `claude --continue` looks for the most recent project transcript in both profiles. The native picker and Umi Next’s past-session list look in the primary history by default, so use the session ID for a secondary conversation. The two account histories remain separate.
+
 ## Constraints that change the design
 
 - **Weekly usage is the immediate bottleneck.** On November 22, both installed CLIs reported 100% used across all models and 99% used for Fable on the same account. Both showed the all-model reset at 09:59 London time on November 23. A verified Ultra has a weekly allowance. Some accounts also have a five-hour window. For a general job, consider the all-model and any active five-hour window. Include the Fable window when the job uses Fable. [Ultra limits](https://support.claude.com/en/articles/17728952-what-is-the-ultra-plan)
