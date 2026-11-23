@@ -80,6 +80,26 @@ else:
         usage.write_text(usage.read_text() + 'Current session: 99% used · resets at 04:00\n')
         self.assertEqual('primary', self.launched('--rotate-code', '--model=sonnet')[0])
 
+    def test_requested_connectors_pin_primary_in_code_workspace(self):
+        self.env['CLAUDE_ROTATE_CODE_ROOTS'] = str(self.cwd)
+        args = ['--model', 'fable', '--model=sonnet']
+        self.assertEqual('second', self.launched(*args)[0])
+        for rule in [('--allowedTools', 'Bash', 'mcp__claude_ai_Gmail__search'),
+                     ('--tools=Read,mcp__claude-in-chrome__navigate',),
+                     ('--allowed-tools', 'Read', '--allowed-tools=mcp__server__*'),
+                     ('--tools', 'Read', 'Browser')]:
+            with self.subTest(rule=rule):
+                self.assertEqual('primary', self.launched(*args, *rule)[0])
+        self.assertEqual('second', self.launched(*args, '--disallowedTools', 'mcp__hosted__*')[0])
+        self.assertEqual('second', self.launched(*args, '--tools', 'Read', 'Bash')[0])
+
+    def test_session_window_without_percentage_is_unknown(self):
+        usage = self.home / 'second-usage'
+        usage.write_text(usage.read_text() + 'Current session: resets at 04:00\n')
+        result = self.run_cli('--rotate-code', '--model', 'sonnet')
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn('second: unrecognized /usage row', result.stderr)
+
     def test_unknown_and_exhausted_allowance(self):
         (self.home / 'second-usage').write_text('Account is signed out\n')
         result = self.run_cli('--rotate-code')

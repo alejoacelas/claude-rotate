@@ -38,14 +38,36 @@ class RoutingError(Exception):
 
 
 def option_value(args, *names):
-    for i, arg in enumerate(args):
-        name, separator, value = arg.partition('=')
+    for i in reversed(range(len(args))):
+        name, separator, value = args[i].partition('=')
         if name in names:
             if separator:
                 return value
             if i + 1 < len(args) and not args[i + 1].startswith('-'):
                 return args[i + 1]
     return None
+
+
+def tool_values(args, names):
+    """Native tool flags accept repeated, space-separated and comma-separated values."""
+    collecting = False
+    values = []
+    for arg in args:
+        if arg.startswith('-'):
+            flag, separator, value = arg.partition('=')
+            collecting = flag in names
+            if collecting and separator:
+                values.append(value)
+        elif collecting:
+            values.append(arg)
+    return values
+
+
+def needs_primary_tools(args):
+    requested = tool_values(args, {'--tools', '--allowedTools', '--allowed-tools',
+                                   '--permission-prompt-tool'})
+    return any(re.search(r'(?:^|[\s,])(?:mcp(?:__|[.:*]|\b)|browser|chrome|claude-in-chrome|computer)',
+                         value, re.I) for value in requested)
 
 
 def in_code_root():
@@ -214,12 +236,13 @@ def main():
         raise RoutingError('second and primary profiles must have distinct directories')
     label = resume_owner(routed_args, flags, {'primary': primary, 'second': second},
                          'second' if mode == 'second' else 'primary')
-    if label == 'second' and flags & PRIMARY_FLAGS:
+    primary_feature = bool(flags & PRIMARY_FLAGS) or needs_primary_tools(routed_args)
+    if label == 'second' and primary_feature:
         raise RoutingError('this session belongs to second but the requested feature requires primary')
     if label is None:
-        if flags & PRIMARY_FLAGS:
+        if primary_feature:
             label = 'primary'
-        elif mode == 'auto' or (not mode and (option_value(routed_args, '--tools') == '' or
+        elif mode == 'auto' or (not mode and (tool_values(routed_args, {'--tools'}) == [''] or
                                              {'--no-chrome', '--strict-mcp-config'} <= flags or
                                              in_code_root())):
             label = select_auto(binary, routed_args, second)
