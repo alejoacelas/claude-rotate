@@ -1,0 +1,109 @@
+"""Exercise the executable as a PATH shim, without credentials, network or model calls."""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from uuid import uuid4
+
+
+LAUNCHER = Path(__file__).with_name('claude_rotate.py').resolve()
+
+
+class LauncherTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.home = Path(directory.name).resolve()
+        self.second = self.home / '.claude-second'
+        self.second.mkdir()
+        self.cwd = self.home / 'my-code'
+        self.cwd.mkdir()
+        self.binary = self.home / 'native-claude'
+        self.binary.write_text(f'#!{sys.executable}\n' + '''
+import json, os, sys
+from pathlib import Path
+label = 'second' if os.environ.get('CLAUDE_CONFIG_DIR') else 'primary'
+if sys.argv[-1:] == ['/usage']:
+    assert '--safe-mode' in sys.argv and '--no-session-persistence' in sys.argv
+    print((Path.home() / (label + '-usage')).read_text())
+else:
+    print(json.dumps([label, sys.argv[1:], os.environ.get('CLAUDE_CODE_OAUTH_TOKEN')]))
+''')
+        self.binary.chmod(0o700)
+        self.env = {'PATH': os.environ['PATH'], 'HOME': str(self.home),
+                    'CLAUDE_ROTATE_BIN': str(self.binary)}
+        self.usage('primary', weekly=40, fable=60)
+        self.usage('second', weekly=10, fable=90)
+
+    def usage(self, label, weekly, fable):
+        (self.home / f'{label}-usage').write_text(
+            f'Current week (all models): {weekly}% used · resets 30/11, 10:00\n'
+            f'Current week (Fable): {fable}% used · resets Nov 30 at 10am\n')
+
+    def run_cli(self, *args):
+        return subprocess.run([LAUNCHER, *args], cwd=self.cwd, env=self.env,
+                              capture_output=True, text=True, timeout=10)
+
+    def launched(self, *args):
+        result = self.run_cli(*args)
+        self.assertEqual(0, result.returncode, result.stderr)
+        return json.loads(result.stdout)
+
+    def test_defaults_flags_and_explicit_credentials(self):
+        self.assertEqual(['primary', ['--no-chrome'], None], self.launched('--no-chrome'))
+        self.assertEqual('second', self.launched('-p', '--tools', '', '--model', 'sonnet', 'work')[0])
+        self.assertEqual('second', self.launched('--tools=', '-p', '--model=sonnet', 'work')[0])
+        self.env['CLAUDE_ROTATE_MODE'] = 'auto'
+        self.assertEqual('primary', self.launched('--chrome')[0])
+        self.assertEqual('primary', self.launched('--mcp-config', 'tools.json')[0])
+        self.assertEqual('primary', self.launched('--dangerously-skip-permissions', 'auth', 'status')[0])
+        self.env['CLAUDE_CODE_OAUTH_TOKEN'] = 'fixture'
+        self.assertEqual(['primary', ['-p', 'work'], 'fixture'],
+                         self.launched('--rotate-code', '-p', 'work'))
+
+    def test_model_capacity_selection_in_opted_in_projects(self):
+        root_file = self.home / '.config/claude-rotate/code-roots'
+        root_file.parent.mkdir(parents=True)
+        root_file.write_text('~/my-code\n')
+        self.assertEqual('primary', self.launched()[0])  # Fable is tight on second.
+        self.assertEqual('second', self.launched('--model', 'sonnet')[0])
+        self.env['CLAUDE_ROTATE_CODE_ROOTS'] = str(self.home / 'other')
+        self.assertEqual('primary', self.launched('--model', 'sonnet')[0])
+        self.assertEqual(['second', ['--model', 'sonnet'], None],
+                         self.launched('--rotate-code', '--model', 'sonnet'))
+        usage = self.home / 'second-usage'
+        usage.write_text(usage.read_text() + 'Current session: 99% used · resets at 04:00\n')
+        self.assertEqual('primary', self.launched('--rotate-code', '--model=sonnet')[0])
+
+    def test_unknown_and_exhausted_allowance(self):
+        (self.home / 'second-usage').write_text('Account is signed out\n')
+        result = self.run_cli('--rotate-code')
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn('second: missing quota', result.stderr)
+        self.assertEqual('', result.stdout)
+        self.usage('primary', 91, 0)
+        self.usage('second', 100, 0)
+        self.assertIn('no eligible allowance', self.run_cli('--rotate-code').stderr)
+
+    def test_resume_and_continue_choose_existing_profile_without_probing(self):
+        self.env['CLAUDE_ROTATE_CODE_ROOTS'] = str(self.cwd)
+        session = str(uuid4())
+        folder = self.second / 'projects' / re.sub('[^A-Za-z0-9]', '-', str(self.cwd))
+        folder.mkdir(parents=True)
+        (folder / f'{session}.jsonl').touch()
+        (self.home / 'second-usage').unlink()
+        self.assertEqual('second', self.launched('--resume', session)[0])
+        self.assertEqual('second', self.launched('--continue')[0])
+        self.assertEqual('primary', self.launched('--resume')[0])
+        result = self.run_cli('--resume', session, '--chrome')
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn('session belongs to second', result.stderr)
+
+
+if __name__ == '__main__':
+    unittest.main()

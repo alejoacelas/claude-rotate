@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+"""Choose a native Claude Code profile once, then replace this process with Claude."""
+
+import fcntl
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from uuid import UUID
+
+
+# These select credentials, a non-default endpoint, or an already selected profile.
+AUTH_ENV = (
+    'CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR',
+    'CLAUDE_CODE_OAUTH_TOKEN_FD', 'CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR',
+    'ANTHROPIC_API_KEY', 'ANTHROPIC_API_KEY_FD', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL',
+    'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY',
+    'CLAUDE_CODE_USE_GATEWAY', 'CLAUDE_CODE_SIMPLE',
+)
+PRIMARY_FLAGS = {'--chrome', '--desktop', '--remote-control', '--cloud', '--environment',
+                 '--mcp-config', '--settings', '--plugin-dir', '--plugin-url', '--file',
+                 '--bare', '--from-pr', '--resume-session-at'}
+SUBCOMMANDS = {'agents', 'attach', 'auth', 'auto-mode', 'config', 'doctor', 'gateway', 'help',
+               'import', 'install', 'logs', 'mcp', 'plugin', 'plugins', 'purge', 'rc',
+               'remote-control', 'respawn', 'rm', 'setup-token', 'stop', 'kill', 'ultrareview',
+               'update', 'upgrade'}
+# Parse just the native lines for these limits. Ignore dates, terminal color and the
+# unrelated percentages in the recommendations printed below the quota section.
+QUOTA_ROW = re.compile(r'^\s*(Current (?:week(?:\s*\([^)]+\))?|session))\s*:\s*'
+                       r'(\d+(?:\.\d+)?)\s*%\s+used\b', re.I)
+
+
+class RoutingError(Exception):
+    pass
+
+
+def option_value(args, *names):
+    for i, arg in enumerate(args):
+        name, separator, value = arg.partition('=')
+        if name in names:
+            if separator:
+                return value
+            if i + 1 < len(args) and not args[i + 1].startswith('-'):
+                return args[i + 1]
+    return None
+
+
+def in_code_root():
+    configured = os.environ.get('CLAUDE_ROTATE_CODE_ROOTS')
+    if configured is None:
+        settings = Path.home() / '.config/claude-rotate/code-roots'
+        if not settings.is_file():
+            return False
+        roots = [line.strip() for line in settings.read_text().splitlines()
+                 if line.strip() and not line.lstrip().startswith('#')]
+    else:
+        roots = [root for root in configured.split(os.pathsep) if root]
+    cwd = Path.cwd()
+    for root in roots:
+        path = Path(root).expanduser()
+        if not path.is_absolute():
+            raise RoutingError('code roots must be absolute paths or start with ~/')
+        if cwd.is_relative_to(path.resolve()):
+            return True
+    return False
+
+
+def native_env(label, second):
+    env = os.environ.copy()
+    if label == 'second':
+        env['CLAUDE_CONFIG_DIR'] = str(second)
+    return env
+
+
+def headroom(output, include_fable):
+    limits = {}
+    for line in output.splitlines():
+        line = re.sub(r'\x1b\[[0-9;]*m', '', line)
+        if not line.lstrip().lower().startswith(('current session', 'current week')):
+            continue
+        row = QUOTA_ROW.match(line)
+        if not row:
+            raise RoutingError('unrecognized /usage row')
+        label = row.group(1).lower()
+        if label in limits or not 0 <= float(row.group(2)) <= 100:
+            raise RoutingError('invalid or duplicate /usage row')
+        limits[label] = float(row.group(2))
+    required = ['current week (all models)']
+    if include_fable:
+        required.append('current week (fable)')
+    if 'current session' in limits:
+        required.append('current session')
+    if any(name not in limits for name in required):
+        raise RoutingError('missing quota in /usage')
+    return 100 - max(limits[name] for name in required)
+
+
+def read_usage(binary, label, second, include_fable):
+    env = native_env(label, second)
+    env.update(LC_ALL='C', LANG='C', NO_COLOR='1', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1',
+               CLAUDE_ROTATE_PROBE='1')
+    # A clean cwd and safe mode avoid running project hooks, plugins or MCP servers
+    # in a probe. /usage is a local CLI command. Never retry with a model prompt.
+    try:
+        with tempfile.TemporaryDirectory(prefix='claude-rotate-usage-') as directory:
+            probe = subprocess.run([binary, '--safe-mode', '-p', '--no-session-persistence',
+                                    '--no-chrome', '--strict-mcp-config', '/usage'],
+                                   cwd=directory, env=env, stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                   text=True, errors='replace', timeout=25)
+        if probe.returncode:
+            raise RoutingError('/usage exited unsuccessfully')
+        return headroom(probe.stdout, include_fable)
+    except subprocess.TimeoutExpired:
+        raise RoutingError('/usage timed out') from None
+
+
+def resume_owner(args, flags, profiles, default):
+    if flags.intersection({'--resume', '-r'}):
+        value = option_value(args, '--resume', '-r')
+        try:
+            session = str(UUID(value or ''))
+        except ValueError:
+            return default  # Native name search/picker operates in the selected profile.
+        owners = [label for label, profile in profiles.items()
+                  if next((profile / 'projects').glob(f'*/{session}.jsonl'), None)]
+        if len(owners) > 1:
+            raise RoutingError('both profiles contain this session; set CLAUDE_CONFIG_DIR explicitly')
+        return owners[0] if owners else default
+    if flags.intersection({'--continue', '-c'}):
+        # Claude puts this folder's transcripts directly in its encoded project directory.
+        project = re.sub(r'[^A-Za-z0-9]', '-', str(Path.cwd()))
+        latest = {}
+        for label, profile in profiles.items():
+            files = (profile / 'projects' / project).glob('*.jsonl')
+            latest[label] = max((path.stat().st_mtime_ns for path in files), default=0)
+        return max(latest, key=latest.get) if len(set(latest.values())) > 1 else default
+    return None
+
+
+def select_auto(binary, args, second):
+    model = (option_value(args, '--model') or os.environ.get('ANTHROPIC_MODEL') or '').lower()
+    # The default can come from several settings layers. When unspecified, allow
+    # for Fable, which is the configured default on the target machines.
+    include_fable = not any(family in model for family in ('opus', 'sonnet', 'haiku'))
+    reserve = float(os.environ.get('CLAUDE_ROTATE_PRIMARY_RESERVE', '10'))
+    if not 0 <= reserve <= 100:
+        raise RoutingError('CLAUDE_ROTATE_PRIMARY_RESERVE must be between 0 and 100')
+    if not second.is_dir():
+        raise RoutingError('second profile does not exist; sign in to it first')
+    remaining = {}
+    problems = []
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        probes = {label: pool.submit(read_usage, binary, label, second, include_fable)
+                  for label in ('primary', 'second')}
+        for label, probe in probes.items():
+            try:
+                remaining[label] = probe.result()
+            except RoutingError as error:
+                problems.append(f'{label}: {error}')
+    if problems:
+        raise RoutingError('; '.join(problems) + '. Set CLAUDE_ROTATE_MODE=primary to choose explicitly.')
+    scores = {'primary': remaining['primary'] - reserve, 'second': remaining['second']}
+    if max(scores.values()) <= 0:
+        raise RoutingError('no eligible allowance remains after the primary reserve; check /usage for reset times')
+    # Successive equal-capacity serial jobs alternate on this machine, even if
+    # Claude has not yet reflected the last launch in /usage.
+    state = Path.home() / '.local/state/claude-rotate'
+    state.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with (state / 'last-account').open('a+', encoding='utf-8') as previous:
+        fcntl.flock(previous, fcntl.LOCK_EX)
+        previous.seek(0)
+        last = previous.read().strip()
+        label = max(scores, key=lambda name: (scores[name], name != last, name == 'second'))
+        previous.seek(0)
+        previous.truncate()
+        previous.write(label + '\n')
+    return label
+
+
+def main():
+    args = sys.argv[1:]
+    separator = args.index('--') if '--' in args else len(args)
+    routed_args = args[:separator]
+    code_only = '--rotate-code' in routed_args
+    if code_only:
+        routed_args = [arg for arg in routed_args if arg != '--rotate-code']
+        args = routed_args + args[separator:]
+    binary = Path(os.environ.get('CLAUDE_ROTATE_BIN', '~/.local/bin/claude')).expanduser().resolve()
+    if binary == Path(__file__).resolve() or not os.access(binary, os.X_OK):
+        raise RoutingError('set CLAUDE_ROTATE_BIN to the executable native Claude CLI')
+    if (os.environ.get('CLAUDE_ROTATE_EXEC_PID') == str(os.getpid())
+            or os.environ.get('CLAUDE_ROTATE_PROBE') == '1'):
+        raise RoutingError('CLAUDE_ROTATE_BIN points back to the launcher')
+    os.environ['CLAUDE_ROTATE_EXEC_PID'] = str(os.getpid())
+    second = Path(os.environ.get('CLAUDE_ROTATE_SECOND_DIR', '~/.claude-second')).expanduser().resolve()
+    primary = Path.home() / '.claude'
+    mode = os.environ.get('CLAUDE_ROTATE_MODE', '')
+    if mode not in ('', 'primary', 'second', 'auto'):
+        raise RoutingError('CLAUDE_ROTATE_MODE must be primary, second or auto')
+    if code_only:
+        mode = 'auto'
+    flags = {arg.split('=', 1)[0] for arg in routed_args if arg.startswith('-')}
+    explicit_auth = any(os.environ.get(key) for key in AUTH_ENV)
+    # Native global flags can precede `auth logout` or another management command.
+    utility = bool(SUBCOMMANDS.intersection(routed_args) or flags & {'--help', '-h', '--version', '-v'})
+    usage_command = '/usage' in routed_args and not (mode in ('second', 'auto'))
+    if explicit_auth or utility or usage_command:
+        os.execv(str(binary), [str(binary), *args])
+    if second == primary.resolve():
+        raise RoutingError('second and primary profiles must have distinct directories')
+    label = resume_owner(routed_args, flags, {'primary': primary, 'second': second},
+                         'second' if mode == 'second' else 'primary')
+    if label == 'second' and flags & PRIMARY_FLAGS:
+        raise RoutingError('this session belongs to second but the requested feature requires primary')
+    if label is None:
+        if flags & PRIMARY_FLAGS:
+            label = 'primary'
+        elif mode == 'auto' or (not mode and (option_value(routed_args, '--tools') == '' or
+                                             {'--no-chrome', '--strict-mcp-config'} <= flags or
+                                             in_code_root())):
+            label = select_auto(binary, routed_args, second)
+        else:
+            label = mode or 'primary'
+    if label == 'second' and not second.is_dir():
+        raise RoutingError('second profile does not exist; sign in to it first')
+    if sys.stderr.isatty():
+        print(f'claude-rotate: {label}', file=sys.stderr)
+    os.execve(str(binary), [str(binary), *args], native_env(label, second))
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (RoutingError, OSError, ValueError) as error:
+        print(f'claude-rotate: {error}', file=sys.stderr)
+        sys.exit(2)
