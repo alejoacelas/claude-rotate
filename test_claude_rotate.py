@@ -97,15 +97,15 @@ else:
         usage = self.home / 'second-usage'
         usage.write_text(usage.read_text() + 'Current session: resets at 04:00\n')
         result = self.run_cli('--rotate-code', '--model', 'sonnet')
-        self.assertNotEqual(0, result.returncode)
-        self.assertIn('second: unrecognized /usage row', result.stderr)
+        self.assertEqual(0, result.returncode)
+        self.assertIn('second: unrecognized /usage row; starting on primary', result.stderr)
+        self.assertEqual('primary', json.loads(result.stdout)[0])
 
     def test_unknown_and_exhausted_allowance(self):
         (self.home / 'second-usage').write_text('Account is signed out\n')
         result = self.run_cli('--rotate-code')
-        self.assertNotEqual(0, result.returncode)
-        self.assertIn('second: missing quota', result.stderr)
-        self.assertEqual('', result.stdout)
+        self.assertEqual(0, result.returncode)
+        self.assertIn('second: missing quota in /usage; starting on primary', result.stderr)
         self.usage('primary', 91, 0)
         self.usage('second', 100, 0)
         self.assertIn('no eligible allowance', self.run_cli('--rotate-code').stderr)
@@ -163,8 +163,19 @@ else:
         self.assertIn('using the reading from 60 minutes ago', result.stderr)
         saved.write_text(f'{value} {__import__("time").time() - 7 * 3600}\n')
         result = self.run_cli(*args)
-        self.assertNotEqual(0, result.returncode)
-        self.assertIn('second: missing quota', result.stderr)
+        self.assertEqual('primary', json.loads(result.stdout)[0])
+        self.assertIn('second: missing quota in /usage; starting on primary', result.stderr)
+
+    def test_prefer_file_keeps_an_account_until_it_runs_low(self):
+        config = self.home / '.config/claude-rotate'
+        config.mkdir(parents=True)
+        (config / 'second-size').write_text('0.25\n')
+        args = ('--rotate-code', '--model', 'sonnet')
+        self.assertEqual('primary', self.launched(*args)[0])  # 60 - 10 beats 90 * 0.25
+        (config / 'prefer').write_text('second\n')
+        self.assertEqual('second', self.launched(*args)[0])
+        self.usage('second', weekly=96, fable=0)
+        self.assertEqual('primary', self.launched(*args)[0])
 
 
 if __name__ == '__main__':

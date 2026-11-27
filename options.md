@@ -10,6 +10,8 @@ An explicit `--chrome` or hosted connector tool request uses primary. For an unf
 
 While `~/.config/claude-rotate/rotate-all` exists, every new session is chosen by remaining allowance, BB threads included; BB always passes browser and plugin flags, so without the file its threads all start on primary. `~/.config/claude-rotate/second-size` holds the second plan's allowance relative to primary (`0.25` for Max 5x beside Max 20x), so the comparison is of real headroom. A session keeps the connectors and browser pairing of the account it lands on.
 
+`~/.config/claude-rotate/prefer` names an account a machine uses for as long as that account has more than 5% of its allowance left. The server prefers `second`, which leaves primary for the Mac, where sessions are interactive and peaks are sharper. A usage reading is reused for five minutes. When a check fails, the last reading from the past six hours stands in; with no reading, the session starts on primary and says so.
+
 `claude --resume SESSION_ID` finds the account that owns a saved transcript on that machine. `claude --continue` looks for the most recent project transcript in both profiles. The native picker and Umi Next’s past-session list look in the primary history by default, so use the session ID for a secondary conversation. The two account histories remain separate.
 
 ## Constraints that change the design

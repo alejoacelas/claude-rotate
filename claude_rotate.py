@@ -223,7 +223,10 @@ def select_auto(binary, args, second):
             except RoutingError as error:
                 problems.append(f'{label}: {error}')
     if problems:
-        raise RoutingError('; '.join(problems) + '. Set CLAUDE_ROTATE_MODE=primary to choose explicitly.')
+        # Approved fallback: with no usage reading at all, start on primary and say
+        # so, since a session that fails to open costs more than a suboptimal account.
+        print('claude-rotate: ' + '; '.join(problems) + '; starting on primary', file=sys.stderr)
+        return 'primary'
     # Percentages are of each plan's own allowance. Scale second's by its size
     # relative to primary (0.25 for Max 5x beside Max 20x) to compare real headroom.
     size_file = Path.home() / '.config/claude-rotate/second-size'
@@ -234,6 +237,14 @@ def select_auto(binary, args, second):
     scores = {'primary': remaining['primary'] - reserve, 'second': remaining['second'] * size}
     if max(scores.values()) <= 0:
         raise RoutingError('no eligible allowance remains after the primary reserve; check /usage for reset times')
+    # A machine can prefer one account (the server prefers second, leaving primary
+    # for the Mac) for as long as that account has more than 5% of its own allowance.
+    prefer_file = Path.home() / '.config/claude-rotate/prefer'
+    preferred = prefer_file.read_text().strip() if prefer_file.is_file() else ''
+    if preferred not in ('', 'primary', 'second'):
+        raise RoutingError('prefer must contain primary or second')
+    if preferred and remaining[preferred] > 5 and scores[preferred] > 0:
+        return preferred
     # Successive equal-capacity serial jobs alternate on this machine, even if
     # Claude has not yet reflected the last launch in /usage.
     state = Path.home() / '.local/state/claude-rotate'
