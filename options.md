@@ -8,7 +8,7 @@ In a new Mac terminal or server `agent` login shell, ordinary `claude` routes el
 
 An explicit `--chrome` or hosted connector tool request uses primary. For an unflagged workflow that needs primary inside a code workspace, set `CLAUDE_ROTATE_MODE=primary` at its entry point. The launcher reserves ten percentage points on primary and compares both accounts’ reported allowances. Explicit credentials and programs calling the native executable by absolute path retain their own authentication. Routing state is local to each machine.
 
-To send every new session to the second account, BB threads included, create `~/.config/claude-rotate/force-second`; delete it to return to the rules above. BB threads always pass browser and plugin flags, so without the file they all start on primary. Sessions started on second have only the connectors and browser pairing that account has authorized.
+While `~/.config/claude-rotate/rotate-all` exists, every new session is chosen by remaining allowance, BB threads included; BB always passes browser and plugin flags, so without the file its threads all start on primary. `~/.config/claude-rotate/second-size` holds the second plan's allowance relative to primary (`0.25` for Max 5x beside Max 20x), so the comparison is of real headroom. A session keeps the connectors and browser pairing of the account it lands on.
 
 `claude --resume SESSION_ID` finds the account that owns a saved transcript on that machine. `claude --continue` looks for the most recent project transcript in both profiles. The native picker and Umi Next’s past-session list look in the primary history by default, so use the session ID for a secondary conversation. The two account histories remain separate.
 

@@ -185,7 +185,14 @@ def select_auto(binary, args, second):
                 problems.append(f'{label}: {error}')
     if problems:
         raise RoutingError('; '.join(problems) + '. Set CLAUDE_ROTATE_MODE=primary to choose explicitly.')
-    scores = {'primary': remaining['primary'] - reserve, 'second': remaining['second']}
+    # Percentages are of each plan's own allowance. Scale second's by its size
+    # relative to primary (0.25 for Max 5x beside Max 20x) to compare real headroom.
+    size_file = Path.home() / '.config/claude-rotate/second-size'
+    size = float(os.environ.get('CLAUDE_ROTATE_SECOND_SIZE')
+                 or (size_file.read_text().strip() if size_file.is_file() else '1'))
+    if not 0 < size <= 100:
+        raise RoutingError('second-size must be a positive ratio of second to primary allowance')
+    scores = {'primary': remaining['primary'] - reserve, 'second': remaining['second'] * size}
     if max(scores.values()) <= 0:
         raise RoutingError('no eligible allowance remains after the primary reserve; check /usage for reset times')
     # Successive equal-capacity serial jobs alternate on this machine, even if
@@ -234,19 +241,19 @@ def main():
         os.execv(str(binary), [str(binary), *args])
     if second == primary.resolve():
         raise RoutingError('second and primary profiles must have distinct directories')
-    # Manual override: while this file exists, new sessions start on second even when
-    # they ask for browser, connector or plugin flags (as every BB thread does). Those
-    # features then run with whatever the second account has authorized.
-    forced = (Path.home() / '.config/claude-rotate/force-second').exists()
+    # While this file exists, every new session is chosen by remaining allowance, even
+    # when it asks for browser, connector or plugin flags (as every BB thread does).
+    # Those features then run with whatever the chosen account has authorized.
+    rotate_all = (Path.home() / '.config/claude-rotate/rotate-all').exists()
     label, found = resume_owner(routed_args, flags, {'primary': primary, 'second': second},
-                                'second' if forced or mode == 'second' else 'primary')
+                                'second' if mode == 'second' else 'primary')
     primary_feature = bool(flags & PRIMARY_FLAGS) or needs_primary_tools(routed_args)
     # A transcript that exists only in second can only be resumed there.
-    if label == 'second' and primary_feature and not (found or forced):
+    if label == 'second' and primary_feature and not found:
         raise RoutingError('this session belongs to second but the requested feature requires primary')
     if label is None:
-        if forced:
-            label = 'second'
+        if rotate_all and mode != 'primary':
+            label = select_auto(binary, routed_args, second)
         elif primary_feature:
             label = 'primary'
         elif mode == 'auto' or (not mode and (tool_values(routed_args, {'--tools'}) == [''] or

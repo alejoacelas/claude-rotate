@@ -126,20 +126,26 @@ else:
         self.assertNotEqual(0, result.returncode)
         self.assertIn('session belongs to second', result.stderr)
 
-    def test_force_file_starts_new_sessions_on_second_and_keeps_owned_ones(self):
-        switch = self.home / '.config/claude-rotate/force-second'
-        switch.parent.mkdir(parents=True)
-        switch.touch()
-        bb = ('--chrome', '--settings', '{}', '--plugin-dir', 'x')
+    def test_rotate_all_file_chooses_by_allowance_scaled_by_plan_size(self):
+        config = self.home / '.config/claude-rotate'
+        config.mkdir(parents=True)
+        (config / 'rotate-all').touch()
+        bb = ('--chrome', '--settings', '{}', '--plugin-dir', 'x', '--model', 'sonnet')
         self.assertEqual('second', self.launched(*bb, '--session-id', str(uuid4()))[0])
-        self.assertEqual('second', self.launched()[0])
+        (config / 'second-size').write_text('0.25\n')  # 90 * 0.25 < 60 - 10
+        self.assertEqual('primary', self.launched(*bb)[0])
+        self.usage('primary', weekly=97, fable=70)
+        self.assertEqual('second', self.launched(*bb)[0])
         session = str(uuid4())
         folder = self.home / '.claude/projects/any'
         folder.mkdir(parents=True)
         (folder / f'{session}.jsonl').touch()
         self.assertEqual('primary', self.launched(*bb, '--resume', session)[0])
         self.assertEqual('primary', self.launched('auth', 'status')[0])
-        switch.unlink()
+        self.env['CLAUDE_ROTATE_MODE'] = 'primary'
+        self.assertEqual('primary', self.launched(*bb)[0])
+        del self.env['CLAUDE_ROTATE_MODE']
+        (config / 'rotate-all').unlink()
         self.assertEqual('primary', self.launched(*bb)[0])
 
 
