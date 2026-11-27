@@ -146,12 +146,12 @@ def resume_owner(args, flags, profiles, default):
         try:
             session = str(UUID(value or ''))
         except ValueError:
-            return default  # Native name search/picker operates in the selected profile.
+            return default, False  # Native name search/picker operates in the selected profile.
         owners = [label for label, profile in profiles.items()
                   if next((profile / 'projects').glob(f'*/{session}.jsonl'), None)]
         if len(owners) > 1:
             raise RoutingError('both profiles contain this session; set CLAUDE_CONFIG_DIR explicitly')
-        return owners[0] if owners else default
+        return (owners[0], True) if owners else (default, False)
     if flags.intersection({'--continue', '-c'}):
         # Claude puts this folder's transcripts directly in its encoded project directory.
         project = re.sub(r'[^A-Za-z0-9]', '-', str(Path.cwd()))
@@ -159,8 +159,8 @@ def resume_owner(args, flags, profiles, default):
         for label, profile in profiles.items():
             files = (profile / 'projects' / project).glob('*.jsonl')
             latest[label] = max((path.stat().st_mtime_ns for path in files), default=0)
-        return max(latest, key=latest.get) if len(set(latest.values())) > 1 else default
-    return None
+        return (max(latest, key=latest.get), True) if len(set(latest.values())) > 1 else (default, False)
+    return None, False
 
 
 def select_auto(binary, args, second):
@@ -234,13 +234,20 @@ def main():
         os.execv(str(binary), [str(binary), *args])
     if second == primary.resolve():
         raise RoutingError('second and primary profiles must have distinct directories')
-    label = resume_owner(routed_args, flags, {'primary': primary, 'second': second},
-                         'second' if mode == 'second' else 'primary')
+    # Manual override: while this file exists, new sessions start on second even when
+    # they ask for browser, connector or plugin flags (as every BB thread does). Those
+    # features then run with whatever the second account has authorized.
+    forced = (Path.home() / '.config/claude-rotate/force-second').exists()
+    label, found = resume_owner(routed_args, flags, {'primary': primary, 'second': second},
+                                'second' if forced or mode == 'second' else 'primary')
     primary_feature = bool(flags & PRIMARY_FLAGS) or needs_primary_tools(routed_args)
-    if label == 'second' and primary_feature:
+    # A transcript that exists only in second can only be resumed there.
+    if label == 'second' and primary_feature and not (found or forced):
         raise RoutingError('this session belongs to second but the requested feature requires primary')
     if label is None:
-        if primary_feature:
+        if forced:
+            label = 'second'
+        elif primary_feature:
             label = 'primary'
         elif mode == 'auto' or (not mode and (tool_values(routed_args, {'--tools'}) == [''] or
                                              {'--no-chrome', '--strict-mcp-config'} <= flags or

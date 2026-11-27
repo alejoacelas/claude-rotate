@@ -120,9 +120,27 @@ else:
         self.assertEqual('second', self.launched('--resume', session)[0])
         self.assertEqual('second', self.launched('--continue')[0])
         self.assertEqual('primary', self.launched('--resume')[0])
-        result = self.run_cli('--resume', session, '--chrome')
+        self.assertEqual('second', self.launched('--resume', session, '--chrome')[0])
+        self.env['CLAUDE_ROTATE_MODE'] = 'second'
+        result = self.run_cli('--resume', '--chrome')
         self.assertNotEqual(0, result.returncode)
         self.assertIn('session belongs to second', result.stderr)
+
+    def test_force_file_starts_new_sessions_on_second_and_keeps_owned_ones(self):
+        switch = self.home / '.config/claude-rotate/force-second'
+        switch.parent.mkdir(parents=True)
+        switch.touch()
+        bb = ('--chrome', '--settings', '{}', '--plugin-dir', 'x')
+        self.assertEqual('second', self.launched(*bb, '--session-id', str(uuid4()))[0])
+        self.assertEqual('second', self.launched()[0])
+        session = str(uuid4())
+        folder = self.home / '.claude/projects/any'
+        folder.mkdir(parents=True)
+        (folder / f'{session}.jsonl').touch()
+        self.assertEqual('primary', self.launched(*bb, '--resume', session)[0])
+        self.assertEqual('primary', self.launched('auth', 'status')[0])
+        switch.unlink()
+        self.assertEqual('primary', self.launched(*bb)[0])
 
 
 if __name__ == '__main__':
