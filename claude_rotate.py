@@ -123,8 +123,9 @@ def headroom(output, include_fable):
 
 def probe_usage(binary, label, second, include_fable):
     env = native_env(label, second)
-    env.update(LC_ALL='C', LANG='C', NO_COLOR='1', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1',
-               CLAUDE_ROTATE_PROBE='1')
+    # Do not set CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC here: it appears to stop
+    # /usage from fetching quota, so rows showed only when another run had just done so.
+    env.update(LC_ALL='C', LANG='C', NO_COLOR='1', CLAUDE_ROTATE_PROBE='1')
     # A clean cwd and safe mode avoid running project hooks, plugins or MCP servers
     # in a probe. /usage is a local CLI command. Never retry with a model prompt.
     try:
