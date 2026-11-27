@@ -36,7 +36,7 @@ else:
 ''')
         self.binary.chmod(0o700)
         self.env = {'PATH': os.environ['PATH'], 'HOME': str(self.home),
-                    'CLAUDE_ROTATE_BIN': str(self.binary)}
+                    'CLAUDE_ROTATE_BIN': str(self.binary), 'CLAUDE_ROTATE_FRESH_SECONDS': '0'}
         self.usage('primary', weekly=40, fable=60)
         self.usage('second', weekly=10, fable=90)
 
@@ -147,6 +147,24 @@ else:
         del self.env['CLAUDE_ROTATE_MODE']
         (config / 'rotate-all').unlink()
         self.assertEqual('primary', self.launched(*bb)[0])
+
+
+    def test_failed_usage_check_uses_last_reading_then_fails_without_one(self):
+        args = ('--rotate-code', '--model', 'sonnet')
+        self.assertEqual('second', self.launched(*args)[0])
+        (self.home / 'second-usage').write_text('What is contributing to your usage?\n')
+        del self.env['CLAUDE_ROTATE_FRESH_SECONDS']
+        self.assertEqual('second', self.launched(*args)[0])  # Reading is minutes old.
+        saved = self.home / '.local/state/claude-rotate/usage-second-other'
+        value = saved.read_text().split()[0]
+        saved.write_text(f'{value} {__import__("time").time() - 3600}\n')
+        result = self.run_cli(*args)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn('using the reading from 60 minutes ago', result.stderr)
+        saved.write_text(f'{value} {__import__("time").time() - 7 * 3600}\n')
+        result = self.run_cli(*args)
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn('second: missing quota', result.stderr)
 
 
 if __name__ == '__main__':

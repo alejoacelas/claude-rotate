@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from uuid import UUID
@@ -120,7 +121,7 @@ def headroom(output, include_fable):
     return 100 - max(limits[name] for name in required)
 
 
-def read_usage(binary, label, second, include_fable):
+def probe_usage(binary, label, second, include_fable):
     env = native_env(label, second)
     env.update(LC_ALL='C', LANG='C', NO_COLOR='1', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1',
                CLAUDE_ROTATE_PROBE='1')
@@ -138,6 +139,44 @@ def read_usage(binary, label, second, include_fable):
         return headroom(probe.stdout, include_fable)
     except subprocess.TimeoutExpired:
         raise RoutingError('/usage timed out') from None
+
+
+FRESH_SECONDS = 300      # Reuse a reading this recent without asking again.
+STALE_SECONDS = 6 * 3600  # Oldest reading that may stand in for a failed check.
+
+
+def read_usage(binary, label, second, include_fable):
+    """Remaining allowance, from a recent saved reading or a new /usage check.
+
+    /usage sometimes prints no quota rows for a while. A launch then uses the last
+    reading from the past six hours and says so, instead of failing to start.
+    """
+    state = Path.home() / '.local/state/claude-rotate'
+    state.mkdir(parents=True, exist_ok=True, mode=0o700)
+    saved = state / f"usage-{label}-{'fable' if include_fable else 'other'}"
+    try:
+        value, when = (float(part) for part in saved.read_text().split())
+        age = time.time() - when
+    except (OSError, ValueError):
+        value, age = None, float('inf')
+    if 0 <= age < float(os.environ.get('CLAUDE_ROTATE_FRESH_SECONDS', FRESH_SECONDS)):
+        return value
+    try:
+        try:
+            fresh = probe_usage(binary, label, second, include_fable)
+        except RoutingError:
+            time.sleep(2)
+            fresh = probe_usage(binary, label, second, include_fable)
+    except RoutingError as error:
+        if 0 <= age < STALE_SECONDS:
+            print(f'claude-rotate: {label}: {error}; using the reading from '
+                  f'{int(age // 60)} minutes ago', file=sys.stderr)
+            return value
+        raise
+    temporary = saved.with_suffix(f'.{os.getpid()}')
+    temporary.write_text(f'{fresh} {time.time()}\n')
+    temporary.replace(saved)
+    return fresh
 
 
 def resume_owner(args, flags, profiles, default):
