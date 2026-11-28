@@ -32,6 +32,11 @@ from pathlib import Path
 label = Path(os.environ.get('CLAUDE_CONFIG_DIR', '.claude-primary')).name.split('-')[-1]
 if sys.argv[-1:] == ['/usage']:
     assert '--safe-mode' in sys.argv and '--no-session-persistence' in sys.argv
+    home = Path.home()
+    replacement = home / (label + '-next-plan')
+    if replacement.exists():
+        profile = home if label == 'primary' else home / ('.claude-' + label)
+        replacement.replace(profile / '.claude.json')
     print((Path.home() / (label + '-usage')).read_text())
 else:
     print(json.dumps([label, sys.argv[1:], os.environ.get('CLAUDE_CODE_OAUTH_TOKEN')]))
@@ -39,8 +44,19 @@ else:
         self.binary.chmod(0o700)
         self.env = {'PATH': os.environ['PATH'], 'HOME': str(self.home),
                     'CLAUDE_ROTATE_BIN': str(self.binary), 'CLAUDE_ROTATE_FRESH_SECONDS': '0'}
+        self.plan('primary', 'ultra')
+        self.plan('second', 'ultra')
         self.usage('primary', weekly=40, fable=60)
         self.usage('second', weekly=10, fable=90)
+
+    def plan(self, label, name, *, next_probe=False):
+        organization, tier = {'free': ('claude_free', None), 'pro': ('claude_pro', None),
+                              'max': ('claude_max', 'default_claude_max_5x'),
+                              'ultra': ('claude_max', 'default_claude_max_20x')}[name]
+        profile = self.home if label == 'primary' else self.home / ('.claude-' + label)
+        dest = self.home / (label + '-next-plan') if next_probe else profile / '.claude.json'
+        dest.write_text(json.dumps({'oauthAccount': {'organizationType': organization,
+                                                    'organizationRateLimitTier': tier}}))
 
     def usage(self, label, weekly, fable):
         reset = datetime.fromtimestamp(time.time() + 6 * 86400, timezone.utc).strftime('%b %d at %I:%M%p')
@@ -135,7 +151,7 @@ else:
         (config / 'rotate-all').touch()
         bb = ('--chrome', '--settings', '{}', '--plugin-dir', 'x', '--model', 'sonnet')
         self.assertEqual('second', self.launched(*bb, '--session-id', str(uuid4()))[0])
-        (config / 'second-size').write_text('0.25\n')  # 90 * 0.25 < 60 - 10
+        self.plan('second', 'max')  # 90 * 5 < (60 - 10) * 10
         self.assertEqual('primary', self.launched(*bb)[0])
         self.usage('primary', weekly=97, fable=70)
         self.assertEqual('second', self.launched(*bb)[0])
@@ -213,9 +229,9 @@ else:
     def test_prefer_file_keeps_an_account_until_it_runs_low(self):
         config = self.home / '.config/claude-rotate'
         config.mkdir(parents=True)
-        (config / 'second-size').write_text('0.25\n')
+        self.plan('second', 'max')
         args = ('--rotate-code', '--model', 'sonnet')
-        self.assertEqual('primary', self.launched(*args)[0])  # 60 - 10 beats 90 * 0.25
+        self.assertEqual('primary', self.launched(*args)[0])
         (config / 'prefer').write_text('second\n')
         self.assertEqual('second', self.launched(*args)[0])
         self.usage('second', weekly=96, fable=0)
@@ -225,14 +241,14 @@ else:
         config = self.home / '.config/claude-rotate'
         config.mkdir(parents=True)
         (config / 'rotate-all').touch()
-        (config / 'second-size').write_text('0.25\n')
+        args = ('--chrome', '--settings', '{}', '--model', 'sonnet')
+        self.plan('second', 'max')
+        self.assertEqual('primary', self.launched(*args)[0])  # Third has no profile yet.
         third = self.home / '.claude-third'
         third.mkdir()
-        self.usage('third', 0, 0)
-        args = ('--chrome', '--settings', '{}', '--model', 'sonnet')
-        self.assertEqual('primary', self.launched(*args)[0])  # Third is still disabled.
-        (config / 'third-size').write_text('0.25\n')
-        self.assertEqual('primary', self.launched(*args)[0])  # 50 beats 25.
+        self.plan('third', 'max')
+        self.usage('third', 6, 6)
+        self.assertEqual('primary', self.launched(*args)[0])  # 500 beats 470.
         self.usage('primary', 87, 87)
         self.usage('second', 100, 100)
         self.assertEqual('third', self.launched(*args)[0])
@@ -246,6 +262,50 @@ else:
         self.assertEqual('third', self.launched(*args, '--continue')[0])
         self.env['CLAUDE_ROTATE_MODE'] = 'third'
         self.assertEqual('third', self.launched(*args)[0])
+
+    def test_upgrade_refreshes_blocked_account_before_old_reset(self):
+        config = self.home / '.config/claude-rotate'
+        config.mkdir(parents=True)
+        (config / 'rotate-all').touch()
+        self.plan('second', 'max')
+        del self.env['CLAUDE_ROTATE_FRESH_SECONDS']
+        args = ('--chrome', '--settings', '{}', '--model', 'sonnet')
+        self.assertEqual('primary', self.launched(*args)[0])
+        now = time.time()
+        journal = self.second / 'projects/work' / f'{uuid4()}.jsonl'
+        journal.parent.mkdir(parents=True)
+        journal.write_text(json.dumps({
+            'type': 'assistant', 'error': 'rate_limit',
+            'timestamp': datetime.fromtimestamp(now, timezone.utc).isoformat(),
+            'quotaLimits': {'status': 'rejected', 'resetsAt': now + 3600, 'rateLimitType': 'five_hour'},
+        }) + '\n')
+        saved = self.home / '.local/state/claude-rotate/usage-second-other'
+        snapshot = json.loads(saved.read_text())
+        snapshot['checked_at'] = now - 301
+        saved.write_text(json.dumps(snapshot))
+        self.plan('second', 'ultra', next_probe=True)
+        self.assertEqual('second', self.launched(*args)[0])
+        self.assertEqual('ultra', json.loads(saved.read_text())['plan'])
+
+    def test_cancelled_plan_can_leave_and_rejoin_rotation(self):
+        args = ('--rotate-code', '--model', 'sonnet')
+        self.assertEqual('second', self.launched(*args)[0])
+        self.plan('second', 'free', next_probe=True)
+        (self.home / 'second-usage').write_text('No paid subscription\n')
+        self.assertEqual('primary', self.launched(*args)[0])
+        self.plan('second', 'max', next_probe=True)
+        self.usage('second', 5, 5)
+        self.assertEqual('primary', self.launched(*args)[0])  # Max has less than primary.
+        self.plan('second', 'ultra', next_probe=True)
+        self.assertEqual('second', self.launched(*args)[0])
+
+    def test_pro_only_joins_for_models_with_included_usage(self):
+        self.plan('second', 'pro')
+        self.usage('primary', 100, 100)
+        self.assertEqual('second', self.launched('--rotate-code', '--model', 'sonnet')[0])
+        result = self.run_cli('--rotate-code', '--model', 'fable')
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn('no eligible allowance', result.stderr)
 
 
 if __name__ == '__main__':

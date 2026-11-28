@@ -42,6 +42,9 @@ RESET = re.compile(r'\bresets\s+(?P<date>[A-Za-z]{3} \d{1,2}|\d{1,2}/\d{1,2})'
 SESSION_WINDOW = 'current session'
 WEEKLY_WINDOW = 'current week (all models)'
 FABLE_WINDOW = 'current week (fable)'
+# Anthropic's published weekly allowances relative to Pro. Ultra retains the
+# old Max 20x tier identifier in Claude Code's account metadata.
+PLAN_SIZE = {'pro': 1, 'max': 5, 'ultra': 10}
 
 
 class RoutingError(Exception):
@@ -153,6 +156,28 @@ def read_windows(output, include_fable, now):
     return {name: reading for name, reading in limits.items() if name in required or name == SESSION_WINDOW}
 
 
+def account_plan(label, profile):
+    # Read the account metadata refreshed by Claude itself, without opening its
+    # credential store. `auth status` can retain the tier from an older login.
+    config = Path.home() / '.claude.json' if label == 'primary' else profile / '.claude.json'
+    try:
+        data = json.loads(config.read_text())
+    except (OSError, ValueError):
+        return None
+    account = data.get('oauthAccount') if isinstance(data, dict) else None
+    if not isinstance(account, dict):
+        return None
+    organization = account.get('organizationType')
+    if organization == 'claude_free':
+        return 'free'
+    if organization == 'claude_pro':
+        return 'pro'
+    if organization == 'claude_ultra':
+        return 'ultra'
+    return {'default_claude_max_5x': 'max', 'default_claude_max_20x': 'ultra',
+            'default_claude_pro': 'pro', 'default_claude_free': 'free'}.get(account.get('organizationRateLimitTier'))
+
+
 def probe_usage(binary, label, profile, include_fable):
     env = native_env(label, profile)
     # Do not set CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC here: it appears to stop
@@ -167,11 +192,17 @@ def probe_usage(binary, label, profile, include_fable):
                                    cwd=directory, env=env, stdin=subprocess.DEVNULL,
                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                    text=True, errors='replace', timeout=25)
-        if probe.returncode:
-            raise RoutingError('/usage exited unsuccessfully')
-        return read_windows(probe.stdout, include_fable, time.time())
     except subprocess.TimeoutExpired:
         raise RoutingError('/usage timed out') from None
+    plan = account_plan(label, profile)
+    # Pro can use Fable with paid usage credits; rotation only uses included quota.
+    if plan == 'free' or (plan == 'pro' and include_fable):
+        return plan, {}
+    if plan not in PLAN_SIZE:
+        raise RoutingError('unrecognized Claude subscription tier')
+    if probe.returncode:
+        raise RoutingError('/usage exited unsuccessfully')
+    return plan, read_windows(probe.stdout, include_fable, time.time())
 
 
 FRESH_SECONDS = 300      # Reuse a reading this recent without asking again.
@@ -217,7 +248,7 @@ def reported_resets(profile, checked_at, include_fable):
 
 
 def read_usage(binary, label, profile, include_fable):
-    """Remaining allowance, from a recent saved reading or a new /usage check.
+    """Subscription tier and remaining allowance from native Claude.
 
     /usage sometimes prints no quota rows for a while. A launch then uses the last
     reading from the past six hours and says so, instead of failing to start.
@@ -226,39 +257,40 @@ def read_usage(binary, label, profile, include_fable):
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
     saved = state / f"usage-{label}-{'fable' if include_fable else 'other'}"
     now = time.time()
+    plan = account_plan(label, profile)
     try:
         cached = json.loads(saved.read_text())
         limits, when = cached['limits'], cached['checked_at']
-        remaining = 100 - max(used for used, _ in limits.values())
-        age = now - when
+        remaining = 100 - max((used for used, _ in limits.values()), default=100)
+        age = now - when if plan == cached['plan'] else float('inf')
     except (OSError, ValueError, KeyError, TypeError):
         limits, remaining, when, age = {}, None, now, float('inf')
     has_recent_reading = 0 <= age < STALE_SECONDS
     resets = list(reported_resets(profile, when, include_fable)) if has_recent_reading else []
-    if any(reset > now for reset in resets):
-        return 0
-    expired = resets or any(reset is not None and reset <= now for _, reset in limits.values())
+    blocked = any(reset > now for reset in resets)
+    expired = any(reset <= now for reset in resets) or any(
+        reset is not None and reset <= now for _, reset in limits.values())
     cache_usable = has_recent_reading and not expired
     if cache_usable and age < float(os.environ.get('CLAUDE_ROTATE_FRESH_SECONDS', FRESH_SECONDS)):
-        return remaining
+        return plan, 0 if blocked else remaining
     try:
         try:
-            fresh = probe_usage(binary, label, profile, include_fable)
+            fresh_plan, fresh = probe_usage(binary, label, profile, include_fable)
         except RoutingError:
             time.sleep(2)
-            fresh = probe_usage(binary, label, profile, include_fable)
+            fresh_plan, fresh = probe_usage(binary, label, profile, include_fable)
     except RoutingError as error:
-        if cache_usable:
+        if account_plan(label, profile) == plan and (cache_usable or blocked):
             print(f'claude-rotate: {label}: {error}; using the reading from '
                   f'{int(age // 60)} minutes ago', file=sys.stderr)
-            return remaining
+            return plan, 0 if blocked else remaining
         raise
     with tempfile.NamedTemporaryFile(mode='w', dir=state, delete=False) as temporary:
-        json.dump({'limits': fresh, 'checked_at': now}, temporary)
+        json.dump({'plan': fresh_plan, 'limits': fresh, 'checked_at': now}, temporary)
     Path(temporary.name).replace(saved)
-    if any(reset > time.time() for reset in reported_resets(profile, now, include_fable)):
-        return 0
-    return 100 - max(used for used, _ in fresh.values())
+    if fresh_plan == plan and any(reset > time.time() for reset in reported_resets(profile, now, include_fable)):
+        return fresh_plan, 0
+    return fresh_plan, 100 - max((used for used, _ in fresh.values()), default=100)
 
 
 def resume_owner(args, flags, profiles, default):
@@ -285,7 +317,7 @@ def resume_owner(args, flags, profiles, default):
     return None, False
 
 
-def select_auto(binary, args, profiles, ratios, config):
+def select_auto(binary, args, profiles, config):
     model = (option_value(args, '--model') or os.environ.get('ANTHROPIC_MODEL') or '').lower()
     # The default can come from several settings layers. When unspecified, allow
     # for Fable, which is the configured default on the target machines.
@@ -293,7 +325,7 @@ def select_auto(binary, args, profiles, ratios, config):
     reserve = float(os.environ.get('CLAUDE_ROTATE_PRIMARY_RESERVE', '10'))
     if not 0 <= reserve <= 100:
         raise RoutingError('CLAUDE_ROTATE_PRIMARY_RESERVE must be between 0 and 100')
-    remaining = {}
+    readings = {}
     problems = []
     with ThreadPoolExecutor(max_workers=len(profiles)) as pool:
         probes = {label: pool.submit(read_usage, binary, label, profile, include_fable)
@@ -301,29 +333,27 @@ def select_auto(binary, args, profiles, ratios, config):
         problems.extend(f'{label}: profile does not exist; sign in to it first' for label in profiles if label not in probes)
         for label, probe in probes.items():
             try:
-                remaining[label] = probe.result()
+                readings[label] = probe.result()
             except RoutingError as error:
                 problems.append(f'{label}: {error}')
-    if problems and not remaining:
-        # Approved fallback: with no usage reading at all, start on primary and say
-        # so, since a session that fails to open costs more than a suboptimal account.
-        print('claude-rotate: ' + '; '.join(problems) + '; starting on primary', file=sys.stderr)
-        return 'primary'
-    # Compare the share of primary's allowance each account has available.
-    scores = {label: (value - reserve if label == 'primary' else value * ratios[label])
-              for label, value in remaining.items()}
-    if max(scores.values()) <= 0:
-        if 'primary' not in remaining:
+    # Convert percentages to a common scale and reserve part of primary's capacity.
+    scores = {label: (value - (reserve if label == 'primary' else 0)) * PLAN_SIZE.get(plan, 0)
+              for label, (plan, value) in readings.items()}
+    if max(scores.values(), default=0) <= 0:
+        primary_plan = account_plan('primary', profiles['primary'])
+        if 'primary' not in readings and primary_plan in PLAN_SIZE and not (primary_plan == 'pro' and include_fable):
             print('claude-rotate: ' + '; '.join(problems) + '; starting on primary', file=sys.stderr)
             return 'primary'
-        raise RoutingError('no eligible allowance remains after the primary reserve; check /usage for reset times')
+        detail = '; '.join(problems)
+        raise RoutingError('no eligible allowance remains after the primary reserve; check /usage for reset times'
+                           + (f' ({detail})' if detail else ''))
     # A machine can prefer one account (the server prefers second, leaving primary
     # for the Mac) for as long as that account has more than 5% of its own allowance.
     prefer_file = config / 'prefer'
     preferred = prefer_file.read_text().strip() if prefer_file.is_file() else ''
     if preferred and preferred not in profiles:
         raise RoutingError('prefer must name a configured profile')
-    if preferred and remaining.get(preferred, 0) > 5 and scores[preferred] > 0:
+    if preferred and preferred in readings and readings[preferred][1] > 5 and scores[preferred] > 0:
         label = preferred
     else:
         # Successive equal-capacity serial jobs alternate on this machine, even if
@@ -346,25 +376,16 @@ def select_auto(binary, args, profiles, ratios, config):
     return label
 
 
-def configured_profiles(config):
+def configured_profiles():
     profiles = {'primary': Path.home().joinpath('.claude').resolve()}
-    ratios = {}
     for label in ('second', 'third'):
-        size_file = config / f'{label}-size'
-        size = os.environ.get(f'CLAUDE_ROTATE_{label.upper()}_SIZE')
-        if size is None and size_file.is_file():
-            size = size_file.read_text().strip()
-        if size is None and label != 'second':
-            continue
-        ratio = float(size if size is not None else '1')
-        if not 0 < ratio <= 100:
-            raise RoutingError(f'{label}-size must be a positive ratio of {label} to primary allowance')
-        profiles[label] = Path(os.environ.get(f'CLAUDE_ROTATE_{label.upper()}_DIR',
-                                              f'~/.claude-{label}')).expanduser().resolve()
-        ratios[label] = ratio
+        profile = Path(os.environ.get(f'CLAUDE_ROTATE_{label.upper()}_DIR',
+                                      f'~/.claude-{label}')).expanduser().resolve()
+        if label == 'second' or profile.is_dir():
+            profiles[label] = profile
     if len(set(profiles.values())) != len(profiles):
         raise RoutingError('Claude profiles must have distinct directories')
-    return profiles, ratios
+    return profiles
 
 
 def main():
@@ -395,9 +416,9 @@ def main():
     if explicit_auth or utility or usage_command:
         os.execv(str(binary), [str(binary), *args])
     config = Path.home() / '.config/claude-rotate'
-    profiles, ratios = configured_profiles(config)
+    profiles = configured_profiles()
     if mode == 'third' and mode not in profiles:
-        raise RoutingError('set third-size to enable the third account')
+        raise RoutingError('third profile does not exist; sign in to it first')
     # While this file exists, every new session is chosen by remaining allowance, even
     # when it asks for browser, connector or plugin flags (as every BB thread does).
     # Those features then run with whatever the chosen account has authorized.
@@ -405,7 +426,7 @@ def main():
     label, found = resume_owner(routed_args, flags, profiles, mode if mode in profiles else 'primary')
     primary_feature = bool(flags & PRIMARY_FLAGS) or needs_primary_tools(routed_args)
     # A transcript can still be resumed on the profile that owns it.
-    if label in ratios and primary_feature and not found and not rotate_all:
+    if label not in (None, 'primary') and primary_feature and not found and not rotate_all:
         raise RoutingError(f'this session belongs to {label} but the requested feature requires primary')
     if label is None:
         if primary_feature and not rotate_all:
@@ -414,7 +435,7 @@ def main():
             label = mode
         elif rotate_all or mode == 'auto' or tool_values(routed_args, {'--tools'}) == [''] or (
                 {'--no-chrome', '--strict-mcp-config'} <= flags or in_code_root()):
-            label = select_auto(binary, routed_args, profiles, ratios, config)
+            label = select_auto(binary, routed_args, profiles, config)
         else:
             label = 'primary'
     if label != 'primary' and not profiles[label].is_dir():
