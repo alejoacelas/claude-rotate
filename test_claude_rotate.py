@@ -29,7 +29,7 @@ class LauncherTest(unittest.TestCase):
         self.binary.write_text(f'#!{sys.executable}\n' + '''
 import json, os, sys
 from pathlib import Path
-label = 'second' if os.environ.get('CLAUDE_CONFIG_DIR') else 'primary'
+label = Path(os.environ.get('CLAUDE_CONFIG_DIR', '.claude-primary')).name.split('-')[-1]
 if sys.argv[-1:] == ['/usage']:
     assert '--safe-mode' in sys.argv and '--no-session-persistence' in sys.argv
     print((Path.home() / (label + '-usage')).read_text())
@@ -220,6 +220,32 @@ else:
         self.assertEqual('second', self.launched(*args)[0])
         self.usage('second', weekly=96, fable=0)
         self.assertEqual('primary', self.launched(*args)[0])
+
+    def test_third_competes_by_plan_size_and_keeps_its_sessions(self):
+        config = self.home / '.config/claude-rotate'
+        config.mkdir(parents=True)
+        (config / 'rotate-all').touch()
+        (config / 'second-size').write_text('0.25\n')
+        third = self.home / '.claude-third'
+        third.mkdir()
+        self.usage('third', 0, 0)
+        args = ('--chrome', '--settings', '{}', '--model', 'sonnet')
+        self.assertEqual('primary', self.launched(*args)[0])  # Third is still disabled.
+        (config / 'third-size').write_text('0.25\n')
+        self.assertEqual('primary', self.launched(*args)[0])  # 50 beats 25.
+        self.usage('primary', 87, 87)
+        self.usage('second', 100, 100)
+        self.assertEqual('third', self.launched(*args)[0])
+        self.usage('third', 100, 100)
+        self.assertEqual('primary', self.launched(*args)[0])
+        session = str(uuid4())
+        folder = third / 'projects' / re.sub('[^A-Za-z0-9]', '-', str(self.cwd))
+        folder.mkdir(parents=True)
+        (folder / f'{session}.jsonl').touch()
+        self.assertEqual('third', self.launched(*args, '--resume', session)[0])
+        self.assertEqual('third', self.launched(*args, '--continue')[0])
+        self.env['CLAUDE_ROTATE_MODE'] = 'third'
+        self.assertEqual('third', self.launched(*args)[0])
 
 
 if __name__ == '__main__':

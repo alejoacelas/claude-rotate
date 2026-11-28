@@ -101,10 +101,10 @@ def in_code_root():
     return False
 
 
-def native_env(label, second):
+def native_env(label, profile):
     env = os.environ.copy()
-    if label == 'second':
-        env['CLAUDE_CONFIG_DIR'] = str(second)
+    if label != 'primary':
+        env['CLAUDE_CONFIG_DIR'] = str(profile)
     return env
 
 
@@ -153,8 +153,8 @@ def read_windows(output, include_fable, now):
     return {name: reading for name, reading in limits.items() if name in required or name == SESSION_WINDOW}
 
 
-def probe_usage(binary, label, second, include_fable):
-    env = native_env(label, second)
+def probe_usage(binary, label, profile, include_fable):
+    env = native_env(label, profile)
     # Do not set CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC here: it appears to stop
     # /usage from fetching quota, so rows showed only when another run had just done so.
     env.update(LC_ALL='C', LANG='C', NO_COLOR='1', CLAUDE_ROTATE_PROBE='1')
@@ -216,7 +216,7 @@ def reported_resets(profile, checked_at, include_fable):
             continue
 
 
-def read_usage(binary, label, second, include_fable):
+def read_usage(binary, label, profile, include_fable):
     """Remaining allowance, from a recent saved reading or a new /usage check.
 
     /usage sometimes prints no quota rows for a while. A launch then uses the last
@@ -233,7 +233,6 @@ def read_usage(binary, label, second, include_fable):
         age = now - when
     except (OSError, ValueError, KeyError, TypeError):
         limits, remaining, when, age = {}, None, now, float('inf')
-    profile = second if label == 'second' else Path.home() / '.claude'
     has_recent_reading = 0 <= age < STALE_SECONDS
     resets = list(reported_resets(profile, when, include_fable)) if has_recent_reading else []
     if any(reset > now for reset in resets):
@@ -244,10 +243,10 @@ def read_usage(binary, label, second, include_fable):
         return remaining
     try:
         try:
-            fresh = probe_usage(binary, label, second, include_fable)
+            fresh = probe_usage(binary, label, profile, include_fable)
         except RoutingError:
             time.sleep(2)
-            fresh = probe_usage(binary, label, second, include_fable)
+            fresh = probe_usage(binary, label, profile, include_fable)
     except RoutingError as error:
         if cache_usable:
             print(f'claude-rotate: {label}: {error}; using the reading from '
@@ -272,7 +271,7 @@ def resume_owner(args, flags, profiles, default):
         owners = [label for label, profile in profiles.items()
                   if next((profile / 'projects').glob(f'*/{session}.jsonl'), None)]
         if len(owners) > 1:
-            raise RoutingError('both profiles contain this session; set CLAUDE_CONFIG_DIR explicitly')
+            raise RoutingError('multiple profiles contain this session; set CLAUDE_CONFIG_DIR explicitly')
         return (owners[0], True) if owners else (default, False)
     if flags.intersection({'--continue', '-c'}):
         # Claude puts this folder's transcripts directly in its encoded project directory.
@@ -281,11 +280,12 @@ def resume_owner(args, flags, profiles, default):
         for label, profile in profiles.items():
             files = (profile / 'projects' / project).glob('*.jsonl')
             latest[label] = max((path.stat().st_mtime_ns for path in files), default=0)
-        return (max(latest, key=latest.get), True) if len(set(latest.values())) > 1 else (default, False)
+        newest = [label for label, timestamp in latest.items() if timestamp and timestamp == max(latest.values())]
+        return (newest[0], True) if len(newest) == 1 else (default, False)
     return None, False
 
 
-def select_auto(binary, args, second):
+def select_auto(binary, args, profiles, ratios, config):
     model = (option_value(args, '--model') or os.environ.get('ANTHROPIC_MODEL') or '').lower()
     # The default can come from several settings layers. When unspecified, allow
     # for Fable, which is the configured default on the target machines.
@@ -293,13 +293,12 @@ def select_auto(binary, args, second):
     reserve = float(os.environ.get('CLAUDE_ROTATE_PRIMARY_RESERVE', '10'))
     if not 0 <= reserve <= 100:
         raise RoutingError('CLAUDE_ROTATE_PRIMARY_RESERVE must be between 0 and 100')
-    if not second.is_dir():
-        raise RoutingError('second profile does not exist; sign in to it first')
     remaining = {}
     problems = []
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        probes = {label: pool.submit(read_usage, binary, label, second, include_fable)
-                  for label in ('primary', 'second')}
+    with ThreadPoolExecutor(max_workers=len(profiles)) as pool:
+        probes = {label: pool.submit(read_usage, binary, label, profile, include_fable)
+                  for label, profile in profiles.items() if profile.is_dir() or label == 'primary'}
+        problems.extend(f'{label}: profile does not exist; sign in to it first' for label in profiles if label not in probes)
         for label, probe in probes.items():
             try:
                 remaining[label] = probe.result()
@@ -310,14 +309,8 @@ def select_auto(binary, args, second):
         # so, since a session that fails to open costs more than a suboptimal account.
         print('claude-rotate: ' + '; '.join(problems) + '; starting on primary', file=sys.stderr)
         return 'primary'
-    # Percentages are of each plan's own allowance. Scale second's by its size
-    # relative to primary (0.25 for Max 5x beside Max 20x) to compare real headroom.
-    size_file = Path.home() / '.config/claude-rotate/second-size'
-    size = float(os.environ.get('CLAUDE_ROTATE_SECOND_SIZE')
-                 or (size_file.read_text().strip() if size_file.is_file() else '1'))
-    if not 0 < size <= 100:
-        raise RoutingError('second-size must be a positive ratio of second to primary allowance')
-    scores = {label: (value - reserve if label == 'primary' else value * size)
+    # Compare the share of primary's allowance each account has available.
+    scores = {label: (value - reserve if label == 'primary' else value * ratios[label])
               for label, value in remaining.items()}
     if max(scores.values()) <= 0:
         if 'primary' not in remaining:
@@ -326,10 +319,10 @@ def select_auto(binary, args, second):
         raise RoutingError('no eligible allowance remains after the primary reserve; check /usage for reset times')
     # A machine can prefer one account (the server prefers second, leaving primary
     # for the Mac) for as long as that account has more than 5% of its own allowance.
-    prefer_file = Path.home() / '.config/claude-rotate/prefer'
+    prefer_file = config / 'prefer'
     preferred = prefer_file.read_text().strip() if prefer_file.is_file() else ''
-    if preferred not in ('', 'primary', 'second'):
-        raise RoutingError('prefer must contain primary or second')
+    if preferred and preferred not in profiles:
+        raise RoutingError('prefer must name a configured profile')
     if preferred and remaining.get(preferred, 0) > 5 and scores[preferred] > 0:
         label = preferred
     else:
@@ -341,13 +334,37 @@ def select_auto(binary, args, second):
             fcntl.flock(previous, fcntl.LOCK_EX)
             previous.seek(0)
             last = previous.read().strip()
-            label = max(scores, key=lambda name: (scores[name], name != last, name != 'primary', name))
+            order = list(profiles)
+            next_index = order.index(last) + 1 if last in profiles else 1
+            order = order[next_index:] + order[:next_index]
+            label = max(order, key=lambda name: scores.get(name, float('-inf')))
             previous.seek(0)
             previous.truncate()
             previous.write(label + '\n')
     if problems:
         print('claude-rotate: ' + '; '.join(problems) + f'; starting on {label}', file=sys.stderr)
     return label
+
+
+def configured_profiles(config):
+    profiles = {'primary': Path.home().joinpath('.claude').resolve()}
+    ratios = {}
+    for label in ('second', 'third'):
+        size_file = config / f'{label}-size'
+        size = os.environ.get(f'CLAUDE_ROTATE_{label.upper()}_SIZE')
+        if size is None and size_file.is_file():
+            size = size_file.read_text().strip()
+        if size is None and label != 'second':
+            continue
+        ratio = float(size if size is not None else '1')
+        if not 0 < ratio <= 100:
+            raise RoutingError(f'{label}-size must be a positive ratio of {label} to primary allowance')
+        profiles[label] = Path(os.environ.get(f'CLAUDE_ROTATE_{label.upper()}_DIR',
+                                              f'~/.claude-{label}')).expanduser().resolve()
+        ratios[label] = ratio
+    if len(set(profiles.values())) != len(profiles):
+        raise RoutingError('Claude profiles must have distinct directories')
+    return profiles, ratios
 
 
 def main():
@@ -365,48 +382,46 @@ def main():
             or os.environ.get('CLAUDE_ROTATE_PROBE') == '1'):
         raise RoutingError('CLAUDE_ROTATE_BIN points back to the launcher')
     os.environ['CLAUDE_ROTATE_EXEC_PID'] = str(os.getpid())
-    second = Path(os.environ.get('CLAUDE_ROTATE_SECOND_DIR', '~/.claude-second')).expanduser().resolve()
-    primary = Path.home() / '.claude'
     mode = os.environ.get('CLAUDE_ROTATE_MODE', '')
-    if mode not in ('', 'primary', 'second', 'auto'):
-        raise RoutingError('CLAUDE_ROTATE_MODE must be primary, second or auto')
+    if mode not in ('', 'primary', 'second', 'third', 'auto'):
+        raise RoutingError('CLAUDE_ROTATE_MODE must be primary, second, third or auto')
     if code_only:
         mode = 'auto'
     flags = {arg.split('=', 1)[0] for arg in routed_args if arg.startswith('-')}
     explicit_auth = any(os.environ.get(key) for key in AUTH_ENV)
     # Native global flags can precede `auth logout` or another management command.
     utility = bool(SUBCOMMANDS.intersection(routed_args) or flags & {'--help', '-h', '--version', '-v'})
-    usage_command = '/usage' in routed_args and not (mode in ('second', 'auto'))
+    usage_command = '/usage' in routed_args and mode in ('', 'primary')
     if explicit_auth or utility or usage_command:
         os.execv(str(binary), [str(binary), *args])
-    if second == primary.resolve():
-        raise RoutingError('second and primary profiles must have distinct directories')
+    config = Path.home() / '.config/claude-rotate'
+    profiles, ratios = configured_profiles(config)
+    if mode == 'third' and mode not in profiles:
+        raise RoutingError('set third-size to enable the third account')
     # While this file exists, every new session is chosen by remaining allowance, even
     # when it asks for browser, connector or plugin flags (as every BB thread does).
     # Those features then run with whatever the chosen account has authorized.
-    rotate_all = (Path.home() / '.config/claude-rotate/rotate-all').exists()
-    label, found = resume_owner(routed_args, flags, {'primary': primary, 'second': second},
-                                'second' if mode == 'second' else 'primary')
+    rotate_all = (config / 'rotate-all').exists()
+    label, found = resume_owner(routed_args, flags, profiles, mode if mode in profiles else 'primary')
     primary_feature = bool(flags & PRIMARY_FLAGS) or needs_primary_tools(routed_args)
-    # A transcript that exists only in second can only be resumed there.
-    if label == 'second' and primary_feature and not found:
-        raise RoutingError('this session belongs to second but the requested feature requires primary')
+    # A transcript can still be resumed on the profile that owns it.
+    if label in ratios and primary_feature and not found and not rotate_all:
+        raise RoutingError(f'this session belongs to {label} but the requested feature requires primary')
     if label is None:
-        if rotate_all and mode != 'primary':
-            label = select_auto(binary, routed_args, second)
-        elif primary_feature:
+        if primary_feature and not rotate_all:
             label = 'primary'
-        elif mode == 'auto' or (not mode and (tool_values(routed_args, {'--tools'}) == [''] or
-                                             {'--no-chrome', '--strict-mcp-config'} <= flags or
-                                             in_code_root())):
-            label = select_auto(binary, routed_args, second)
+        elif mode in profiles:
+            label = mode
+        elif rotate_all or mode == 'auto' or tool_values(routed_args, {'--tools'}) == [''] or (
+                {'--no-chrome', '--strict-mcp-config'} <= flags or in_code_root()):
+            label = select_auto(binary, routed_args, profiles, ratios, config)
         else:
-            label = mode or 'primary'
-    if label == 'second' and not second.is_dir():
-        raise RoutingError('second profile does not exist; sign in to it first')
+            label = 'primary'
+    if label != 'primary' and not profiles[label].is_dir():
+        raise RoutingError(f'{label} profile does not exist; sign in to it first')
     if sys.stderr.isatty():
         print(f'claude-rotate: {label}', file=sys.stderr)
-    os.execve(str(binary), [str(binary), *args], native_env(label, second))
+    os.execve(str(binary), [str(binary), *args], native_env(label, profiles[label]))
 
 
 if __name__ == '__main__':
