@@ -474,13 +474,23 @@ def main():
         mode = 'auto'
     flags = {arg.split('=', 1)[0] for arg in routed_args if arg.startswith('-')}
     explicit_auth = any(os.environ.get(key) for key in AUTH_ENV)
+    config = Path.home() / '.config/claude-rotate'
+    paused = (config / 'paused-for-bb-pool').exists()
+    resuming = bool(flags.intersection({'--resume', '-r', '--continue', '-c'}))
+    # BB supplies pooled credentials, but existing sessions can still need the
+    # native profile directory that holds their transcript.
+    pooled_resume = (paused and resuming and os.environ.get('BB_THREAD_ID')
+                     and os.environ.get('CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST') == '1'
+                     and not os.environ.get('CLAUDE_CONFIG_DIR'))
     # Native global flags can precede `auth logout` or another management command.
     utility = bool(SUBCOMMANDS.intersection(routed_args) or flags & {'--help', '-h', '--version', '-v'})
     usage_command = '/usage' in routed_args and mode in ('', 'primary')
-    if explicit_auth or utility or usage_command:
+    if utility or usage_command or (explicit_auth and not pooled_resume) or (paused and not resuming):
         os.execv(str(binary), [str(binary), *args])
-    config = Path.home() / '.config/claude-rotate'
     profiles = configured_profiles()
+    if paused:
+        label, _ = resume_owner(routed_args, flags, profiles, 'primary')
+        os.execve(str(binary), [str(binary), *args], native_env(label, profiles[label]))
     if mode == 'third' and mode not in profiles:
         raise RoutingError('third profile does not exist; sign in to it first')
     # While this file exists, every new session is chosen by remaining allowance, even

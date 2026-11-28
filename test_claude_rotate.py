@@ -338,6 +338,28 @@ else:
         self.assertEqual(['second', [*args, '--model=fable'], None],
                          self.launched(*args, '--model=fable'))
 
+    def test_pool_pause_skips_account_selection_but_keeps_transcript_lookup(self):
+        config = self.home / '.config/claude-rotate'
+        config.mkdir(parents=True)
+        (config / 'rotate-all').touch()
+        pause = config / 'paused-for-bb-pool'
+        pause.touch()
+        session = str(uuid4())
+        folder = self.second / 'projects/work'
+        folder.mkdir(parents=True)
+        (folder / f'{session}.jsonl').touch()
+        self.assertEqual(['primary', ['--model=sonnet'], None], self.launched('--rotate-code', '--model=sonnet'))
+        self.assertEqual('second', self.launched('--resume', session)[0])
+        self.env['CLAUDE_CODE_OAUTH_TOKEN'] = 'fixture'
+        self.assertEqual('primary', self.launched('--resume', session)[0])
+        self.env.update(BB_THREAD_ID='thr_fixture', CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST='1',
+                        ANTHROPIC_BASE_URL='https://pool.example.invalid')
+        self.assertEqual(['second', ['--resume', session], 'fixture'], self.launched('--resume', session))
+        self.assertEqual(['primary', ['--model=sonnet'], 'fixture'], self.launched('--model=sonnet'))
+        del self.env['CLAUDE_CODE_OAUTH_TOKEN'], self.env['ANTHROPIC_BASE_URL']
+        pause.unlink()
+        self.assertEqual('second', self.launched('--model=sonnet')[0])
+
 
 if __name__ == '__main__':
     unittest.main()
