@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from uuid import UUID
@@ -45,10 +46,18 @@ FABLE_WINDOW = 'current week (fable)'
 # Anthropic's published weekly allowances relative to Pro. Ultra retains the
 # old Max 20x tier identifier in Claude Code's account metadata.
 PLAN_SIZE = {'pro': 1, 'max': 5, 'ultra': 10}
+FABLE_RESERVE = 10
 
 
 class RoutingError(Exception):
     pass
+
+
+@dataclass(frozen=True)
+class Allowance:
+    plan: str
+    remaining: float
+    fable_remaining: float | None = None
 
 
 def option_value(args, *names):
@@ -111,6 +120,42 @@ def native_env(label, profile):
     return env
 
 
+def requested_model(args, primary):
+    explicit = option_value(args, '--model')
+    if explicit:
+        # In BB the bare alias is the opt-in picker entry. The concrete Fable
+        # IDs do not expose whether they came from a default or an explicit pick.
+        return explicit.lower(), explicit == 'fable' and bool(os.environ.get('BB_THREAD_ID'))
+    explicit = os.environ.get('ANTHROPIC_MODEL')
+    if explicit:
+        return explicit.lower(), False
+    settings = option_value(args, '--settings')
+    sources = [Path.cwd() / '.claude/settings.local.json', Path.cwd() / '.claude/settings.json',
+               primary / 'settings.json']
+    try:
+        documents = [json.loads(settings if settings.lstrip().startswith('{') else Path(settings).read_text())] if settings else []
+    except (OSError, ValueError):
+        documents = []
+    for path in sources:
+        try:
+            documents.append(json.loads(path.read_text()))
+        except (OSError, ValueError):
+            continue
+    model = next((document['model'] for document in documents
+                  if isinstance(document, dict) and isinstance(document.get('model'), str)),
+                 os.environ.get('ANTHROPIC_DEFAULT_MODEL') or 'opus').lower()
+    return model, 'fable' in model
+
+
+def set_launch_model(args, model):
+    for index in range(len(args) - 1, -1, -1):
+        if args[index].startswith('--model='):
+            return [*args[:index], f'--model={model}', *args[index + 1:]]
+        if args[index] == '--model':
+            return [*args[:index + 1], model, *args[index + 2:]]
+    return ['--model', model, *args]
+
+
 def parse_reset(line, now):
     match = RESET.search(line)
     if not match:
@@ -137,7 +182,7 @@ def parse_reset(line, now):
         return None
 
 
-def read_windows(output, include_fable, now):
+def read_windows(output, model, now):
     limits = {}
     for line in output.splitlines():
         line = re.sub(r'\x1b\[[0-9;]*m', '', line)
@@ -150,10 +195,11 @@ def read_windows(output, include_fable, now):
         if label in limits or not 0 <= float(row.group(2)) <= 100:
             raise RoutingError('invalid or duplicate /usage row')
         limits[label] = (float(row.group(2)), parse_reset(line, now))
-    required = {WEEKLY_WINDOW, FABLE_WINDOW} if include_fable else {WEEKLY_WINDOW}
+    required = {WEEKLY_WINDOW, FABLE_WINDOW} if model == 'fable' else {WEEKLY_WINDOW}
+    applicable = required | {SESSION_WINDOW, f'current week ({model})'}
     if any(name not in limits for name in required):
         raise RoutingError('missing quota in /usage')
-    return {name: reading for name, reading in limits.items() if name in required or name == SESSION_WINDOW}
+    return {name: reading for name, reading in limits.items() if name in applicable}
 
 
 def account_plan(label, profile):
@@ -178,7 +224,7 @@ def account_plan(label, profile):
             'default_claude_pro': 'pro', 'default_claude_free': 'free'}.get(account.get('organizationRateLimitTier'))
 
 
-def probe_usage(binary, label, profile, include_fable):
+def probe_usage(binary, label, profile, model):
     env = native_env(label, profile)
     # Do not set CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC here: it appears to stop
     # /usage from fetching quota, so rows showed only when another run had just done so.
@@ -196,24 +242,26 @@ def probe_usage(binary, label, profile, include_fable):
         raise RoutingError('/usage timed out') from None
     plan = account_plan(label, profile)
     # Pro can use Fable with paid usage credits; rotation only uses included quota.
-    if plan == 'free' or (plan == 'pro' and include_fable):
+    if plan == 'free' or (plan == 'pro' and model == 'fable'):
         return plan, {}
     if plan not in PLAN_SIZE:
         raise RoutingError('unrecognized Claude subscription tier')
     if probe.returncode:
         raise RoutingError('/usage exited unsuccessfully')
-    return plan, read_windows(probe.stdout, include_fable, time.time())
+    return plan, read_windows(probe.stdout, model, time.time())
 
 
 FRESH_SECONDS = 300      # Reuse a reading this recent without asking again.
 STALE_SECONDS = 6 * 3600  # Oldest reading that may stand in for a failed check.
 
 
-def reported_resets(profile, checked_at, include_fable):
+def reported_resets(profile, checked_at, model):
     """Find rejected quota events recorded by Claude, including BB SDK turns."""
     kinds = {'five_hour', 'seven_day'}
-    if include_fable:
+    if model == 'fable':
         kinds.update({'seven_day_fable', 'seven_day_overage_included'})
+    elif model in ('opus', 'sonnet'):
+        kinds.add(f'seven_day_{model}')
     for path in (profile / 'projects').glob('*/*.jsonl'):
         try:
             if path.stat().st_mtime < checked_at:
@@ -247,7 +295,12 @@ def reported_resets(profile, checked_at, include_fable):
             continue
 
 
-def read_usage(binary, label, profile, include_fable):
+def quota_remaining(plan, limits, blocked):
+    fable = 100 - limits[FABLE_WINDOW][0] if FABLE_WINDOW in limits else None
+    return Allowance(plan, 0 if blocked else 100 - max((used for used, _ in limits.values()), default=100), fable)
+
+
+def read_usage(binary, label, profile, model):
     """Subscription tier and remaining allowance from native Claude.
 
     /usage sometimes prints no quota rows for a while. A launch then uses the last
@@ -255,42 +308,40 @@ def read_usage(binary, label, profile, include_fable):
     """
     state = Path.home() / '.local/state/claude-rotate'
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
-    saved = state / f"usage-{label}-{'fable' if include_fable else 'other'}"
+    saved = state / f'usage-{label}-{model}'
     now = time.time()
     plan = account_plan(label, profile)
     try:
         cached = json.loads(saved.read_text())
         limits, when = cached['limits'], cached['checked_at']
-        remaining = 100 - max((used for used, _ in limits.values()), default=100)
         age = now - when if plan == cached['plan'] else float('inf')
     except (OSError, ValueError, KeyError, TypeError):
-        limits, remaining, when, age = {}, None, now, float('inf')
+        limits, when, age = {}, now, float('inf')
     has_recent_reading = 0 <= age < STALE_SECONDS
-    resets = list(reported_resets(profile, when, include_fable)) if has_recent_reading else []
+    resets = list(reported_resets(profile, when, model)) if has_recent_reading else []
     blocked = any(reset > now for reset in resets)
     expired = any(reset <= now for reset in resets) or any(
         reset is not None and reset <= now for _, reset in limits.values())
     cache_usable = has_recent_reading and not expired
     if cache_usable and age < float(os.environ.get('CLAUDE_ROTATE_FRESH_SECONDS', FRESH_SECONDS)):
-        return plan, 0 if blocked else remaining
+        return quota_remaining(plan, limits, blocked)
     try:
         try:
-            fresh_plan, fresh = probe_usage(binary, label, profile, include_fable)
+            fresh_plan, fresh = probe_usage(binary, label, profile, model)
         except RoutingError:
             time.sleep(2)
-            fresh_plan, fresh = probe_usage(binary, label, profile, include_fable)
+            fresh_plan, fresh = probe_usage(binary, label, profile, model)
     except RoutingError as error:
         if account_plan(label, profile) == plan and (cache_usable or blocked):
             print(f'claude-rotate: {label}: {error}; using the reading from '
                   f'{int(age // 60)} minutes ago', file=sys.stderr)
-            return plan, 0 if blocked else remaining
+            return quota_remaining(plan, limits, blocked)
         raise
     with tempfile.NamedTemporaryFile(mode='w', dir=state, delete=False) as temporary:
         json.dump({'plan': fresh_plan, 'limits': fresh, 'checked_at': now}, temporary)
     Path(temporary.name).replace(saved)
-    if fresh_plan == plan and any(reset > time.time() for reset in reported_resets(profile, now, include_fable)):
-        return fresh_plan, 0
-    return fresh_plan, 100 - max((used for used, _ in fresh.values()), default=100)
+    blocked = fresh_plan == plan and any(reset > time.time() for reset in reported_resets(profile, now, model))
+    return quota_remaining(fresh_plan, fresh, blocked)
 
 
 def resume_owner(args, flags, profiles, default):
@@ -317,18 +368,14 @@ def resume_owner(args, flags, profiles, default):
     return None, False
 
 
-def select_auto(binary, args, profiles, config):
-    model = (option_value(args, '--model') or os.environ.get('ANTHROPIC_MODEL') or '').lower()
-    # The default can come from several settings layers. When unspecified, allow
-    # for Fable, which is the configured default on the target machines.
-    include_fable = not any(family in model for family in ('opus', 'sonnet', 'haiku'))
+def select_auto(binary, model, profiles, config, *, switch_fable=False, require_reading=False):
     reserve = float(os.environ.get('CLAUDE_ROTATE_PRIMARY_RESERVE', '10'))
     if not 0 <= reserve <= 100:
         raise RoutingError('CLAUDE_ROTATE_PRIMARY_RESERVE must be between 0 and 100')
     readings = {}
     problems = []
     with ThreadPoolExecutor(max_workers=len(profiles)) as pool:
-        probes = {label: pool.submit(read_usage, binary, label, profile, include_fable)
+        probes = {label: pool.submit(read_usage, binary, label, profile, model)
                   for label, profile in profiles.items() if profile.is_dir() or label == 'primary'}
         problems.extend(f'{label}: profile does not exist; sign in to it first' for label in profiles if label not in probes)
         for label, probe in probes.items():
@@ -337,13 +384,30 @@ def select_auto(binary, args, profiles, config):
             except RoutingError as error:
                 problems.append(f'{label}: {error}')
     # Convert percentages to a common scale and reserve part of primary's capacity.
-    scores = {label: (value - (reserve if label == 'primary' else 0)) * PLAN_SIZE.get(plan, 0)
-              for label, (plan, value) in readings.items()}
+    scores = {label: (reading.remaining - (reserve if label == 'primary' else 0)) * PLAN_SIZE.get(reading.plan, 0)
+              for label, reading in readings.items()}
+    if switch_fable:
+        healthy_fable = {label: score for label, score in scores.items() if score > 0
+                         and (readings[label].fable_remaining or 0) > FABLE_RESERVE}
+        if healthy_fable:
+            scores = healthy_fable
+        elif any(reading.plan in PLAN_SIZE for reading in readings.values()):
+            try:
+                label, _ = select_auto(binary, 'opus', profiles, config, require_reading=True)
+            except RoutingError as error:
+                if max(scores.values(), default=0) <= 0:
+                    raise
+                print(f'claude-rotate: continuing with Fable because Opus is unavailable ({error})', file=sys.stderr)
+            else:
+                print('claude-rotate: starting on Opus because included Fable allowance is low or exhausted',
+                      file=sys.stderr)
+                return label, 'opus'
     if max(scores.values(), default=0) <= 0:
         primary_plan = account_plan('primary', profiles['primary'])
-        if 'primary' not in readings and primary_plan in PLAN_SIZE and not (primary_plan == 'pro' and include_fable):
+        if (not require_reading and 'primary' not in readings and primary_plan in PLAN_SIZE
+                and not (primary_plan == 'pro' and model == 'fable')):
             print('claude-rotate: ' + '; '.join(problems) + '; starting on primary', file=sys.stderr)
-            return 'primary'
+            return 'primary', None
         detail = '; '.join(problems)
         raise RoutingError('no eligible allowance remains after the primary reserve; check /usage for reset times'
                            + (f' ({detail})' if detail else ''))
@@ -353,7 +417,7 @@ def select_auto(binary, args, profiles, config):
     preferred = prefer_file.read_text().strip() if prefer_file.is_file() else ''
     if preferred and preferred not in profiles:
         raise RoutingError('prefer must name a configured profile')
-    if preferred and preferred in readings and readings[preferred][1] > 5 and scores[preferred] > 0:
+    if preferred in scores and readings[preferred].remaining > 5 and scores[preferred] > 0:
         label = preferred
     else:
         # Successive equal-capacity serial jobs alternate on this machine, even if
@@ -373,7 +437,7 @@ def select_auto(binary, args, profiles, config):
             previous.write(label + '\n')
     if problems:
         print('claude-rotate: ' + '; '.join(problems) + f'; starting on {label}', file=sys.stderr)
-    return label
+    return label, None
 
 
 def configured_profiles():
@@ -435,7 +499,11 @@ def main():
             label = mode
         elif rotate_all or mode == 'auto' or tool_values(routed_args, {'--tools'}) == [''] or (
                 {'--no-chrome', '--strict-mcp-config'} <= flags or in_code_root()):
-            label = select_auto(binary, routed_args, profiles, config)
+            model, switch_fable = requested_model(routed_args, profiles['primary'])
+            family = next((family for family in ('fable', 'opus', 'sonnet', 'haiku') if family in model), 'other')
+            label, replacement_model = select_auto(binary, family, profiles, config, switch_fable=switch_fable)
+            if replacement_model:
+                args = set_launch_model(routed_args, replacement_model) + args[len(routed_args):]
         else:
             label = 'primary'
     if label != 'primary' and not profiles[label].is_dir():

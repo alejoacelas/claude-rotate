@@ -18,6 +18,8 @@ Rotation reads the plan from the account metadata Claude Code refreshes during `
 
 `claude --resume SESSION_ID` finds the account that owns a saved transcript on that machine. `claude --continue` looks for the most recent project transcript across the configured profiles. The native picker and Umi Next’s past-session list look in the primary history by default, so use the session ID for a secondary conversation.
 
+For new sessions using the configured Fable default, rotation first looks for an account with more than 10% of its Fable allowance left. If none has room, it starts on Opus when Opus has included allowance. In BB, the **Fable with Opus fallback** picker entry uses the native `fable` alias to opt in. BB passes a concrete model ID even for remembered choices, so the named Fable versions stay pinned. Terminal `--model` selections and resumed sessions keep their requested model.
+
 ## Constraints that change the design
 
 - **Weekly usage is the immediate bottleneck.** On November 22, both installed CLIs reported 100% used across all models and 99% used for Fable on the same account. Both showed the all-model reset at 09:59 London time on November 23. A verified Ultra has a weekly allowance. Some accounts also have a five-hour window. For a general job, consider the all-model and any active five-hour window. Include the Fable window when the job uses Fable. [Ultra limits](https://support.claude.com/en/articles/17728952-what-is-the-ultra-plan)

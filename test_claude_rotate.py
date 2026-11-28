@@ -21,6 +21,9 @@ class LauncherTest(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.home = Path(directory.name).resolve()
+        primary = self.home / '.claude'
+        primary.mkdir()
+        (primary / 'settings.json').write_text('{"model":"fable"}')
         self.second = self.home / '.claude-second'
         self.second.mkdir()
         self.cwd = self.home / 'my-code'
@@ -174,7 +177,7 @@ else:
         (self.home / 'second-usage').write_text('What is contributing to your usage?\n')
         del self.env['CLAUDE_ROTATE_FRESH_SECONDS']
         self.assertEqual('second', self.launched(*args)[0])  # Reading is minutes old.
-        saved = self.home / '.local/state/claude-rotate/usage-second-other'
+        saved = self.home / '.local/state/claude-rotate/usage-second-sonnet'
         snapshot = json.loads(saved.read_text())
         snapshot['checked_at'] = time.time() - 3600
         saved.write_text(json.dumps(snapshot))
@@ -202,7 +205,7 @@ else:
                'quotaLimits': {'status': 'rejected', 'resetsAt': now + 3600, 'rateLimitType': 'five_hour'}}
         journal.write_text(json.dumps(row) + '\n')
         self.assertEqual('primary', self.launched(*args)[0])
-        saved = self.home / '.local/state/claude-rotate/usage-second-other'
+        saved = self.home / '.local/state/claude-rotate/usage-second-sonnet'
         snapshot = json.loads(saved.read_text())
         snapshot['checked_at'] = now - 20
         saved.write_text(json.dumps(snapshot))
@@ -279,7 +282,7 @@ else:
             'timestamp': datetime.fromtimestamp(now, timezone.utc).isoformat(),
             'quotaLimits': {'status': 'rejected', 'resetsAt': now + 3600, 'rateLimitType': 'five_hour'},
         }) + '\n')
-        saved = self.home / '.local/state/claude-rotate/usage-second-other'
+        saved = self.home / '.local/state/claude-rotate/usage-second-sonnet'
         snapshot = json.loads(saved.read_text())
         snapshot['checked_at'] = now - 301
         saved.write_text(json.dumps(snapshot))
@@ -306,6 +309,34 @@ else:
         result = self.run_cli('--rotate-code', '--model', 'fable')
         self.assertNotEqual(0, result.returncode)
         self.assertIn('no eligible allowance', result.stderr)
+
+    def test_default_fable_uses_another_account_then_opus(self):
+        self.usage('primary', 20, 10)
+        self.usage('second', 1, 90)
+        self.assertEqual(['primary', [], None], self.launched('--rotate-code'))
+        self.usage('primary', 20, 91)
+        self.assertEqual(['second', ['--model', 'opus', '--', 'prompt'], None],
+                         self.launched('--rotate-code', '--', 'prompt'))
+        self.usage('second', 1, 89)
+        self.assertEqual(['second', [], None], self.launched('--rotate-code'))
+
+    def test_bb_fable_alias_can_switch_but_concrete_model_stays_pinned(self):
+        config = self.home / '.config/claude-rotate'
+        config.mkdir(parents=True)
+        (config / 'rotate-all').touch()
+        self.env['BB_THREAD_ID'] = 'thr_fixture'
+        self.usage('primary', 20, 91)
+        self.usage('second', 1, 95)
+        with (self.home / 'second-usage').open('a') as usage:
+            usage.write('Current week (Opus): 100% used\n')
+        args = ('--settings', '{}', '--session-id', str(uuid4()))
+        self.assertEqual(['primary', [*args, '--model=opus'], None],
+                         self.launched(*args, '--model=fable'))
+        self.assertEqual(['second', [*args, '--model=claude-fable-5-2'], None],
+                         self.launched(*args, '--model=claude-fable-5-2'))
+        del self.env['BB_THREAD_ID']
+        self.assertEqual(['second', [*args, '--model=fable'], None],
+                         self.launched(*args, '--model=fable'))
 
 
 if __name__ == '__main__':
