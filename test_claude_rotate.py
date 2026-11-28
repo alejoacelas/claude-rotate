@@ -6,7 +6,9 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
@@ -41,9 +43,10 @@ else:
         self.usage('second', weekly=10, fable=90)
 
     def usage(self, label, weekly, fable):
+        reset = datetime.fromtimestamp(time.time() + 6 * 86400, timezone.utc).strftime('%b %d at %I:%M%p')
         (self.home / f'{label}-usage').write_text(
-            f'Current week (all models): {weekly}% used · resets 30/11, 10:00\n'
-            f'Current week (Fable): {fable}% used · resets Nov 30 at 10am\n')
+            f'Current week (all models): {weekly}% used · resets {reset} (UTC)\n'
+            f'Current week (Fable): {fable}% used · resets {reset} (UTC)\n')
 
     def run_cli(self, *args):
         return subprocess.run([LAUNCHER, *args], cwd=self.cwd, env=self.env,
@@ -156,15 +159,56 @@ else:
         del self.env['CLAUDE_ROTATE_FRESH_SECONDS']
         self.assertEqual('second', self.launched(*args)[0])  # Reading is minutes old.
         saved = self.home / '.local/state/claude-rotate/usage-second-other'
-        value = saved.read_text().split()[0]
-        saved.write_text(f'{value} {__import__("time").time() - 3600}\n')
+        snapshot = json.loads(saved.read_text())
+        snapshot['checked_at'] = time.time() - 3600
+        saved.write_text(json.dumps(snapshot))
         result = self.run_cli(*args)
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertIn('using the reading from 60 minutes ago', result.stderr)
-        saved.write_text(f'{value} {__import__("time").time() - 7 * 3600}\n')
+        snapshot['checked_at'] = time.time() - 7 * 3600
+        saved.write_text(json.dumps(snapshot))
         result = self.run_cli(*args)
         self.assertEqual('primary', json.loads(result.stdout)[0])
         self.assertIn('second: missing quota in /usage; starting on primary', result.stderr)
+
+    def test_bb_block_overrides_cached_usage_until_reset(self):
+        config = self.home / '.config/claude-rotate'
+        config.mkdir(parents=True)
+        (config / 'rotate-all').touch()
+        del self.env['CLAUDE_ROTATE_FRESH_SECONDS']
+        args = ('--chrome', '--settings', '{}', '--model', 'sonnet', '--session-id', str(uuid4()))
+        self.assertEqual('second', self.launched(*args)[0])
+        journal = self.second / 'projects/work' / f'{uuid4()}.jsonl'
+        journal.parent.mkdir(parents=True)
+        now = time.time()
+        row = {'type': 'assistant', 'entrypoint': 'sdk-cli', 'error': 'rate_limit',
+               'timestamp': datetime.fromtimestamp(now, timezone.utc).isoformat(),
+               'quotaLimits': {'status': 'rejected', 'resetsAt': now + 3600, 'rateLimitType': 'five_hour'}}
+        journal.write_text(json.dumps(row) + '\n')
+        self.assertEqual('primary', self.launched(*args)[0])
+        saved = self.home / '.local/state/claude-rotate/usage-second-other'
+        snapshot = json.loads(saved.read_text())
+        snapshot['checked_at'] = now - 20
+        saved.write_text(json.dumps(snapshot))
+        row['timestamp'] = datetime.fromtimestamp(now - 10, timezone.utc).isoformat()
+        row['quotaLimits']['resetsAt'] = now - 1
+        journal.write_text(json.dumps(row) + '\n')
+        self.assertEqual('second', self.launched(*args)[0])
+        self.assertGreater(json.loads(saved.read_text())['checked_at'], now)
+        row['quotaLimits']['resetsAt'] = now + 3600
+        journal.write_text(json.dumps(row) + '\n')
+        self.assertEqual('second', self.launched(*args)[0])  # Old rejection predates the newer reading.
+
+    def test_usage_window_reset_refreshes_fresh_cache(self):
+        del self.env['CLAUDE_ROTATE_FRESH_SECONDS']
+        now = time.time()
+        reset = datetime.fromtimestamp(now - 60, timezone.utc).strftime('%b %d, %I:%M%p')
+        usage = self.home / 'second-usage'
+        usage.write_text(usage.read_text() + f'Current session: 100% used · resets {reset} (UTC)\n')
+        args = ('--rotate-code', '--model', 'sonnet')
+        self.assertEqual('primary', self.launched(*args)[0])
+        self.usage('second', weekly=10, fable=90)
+        self.assertEqual('second', self.launched(*args)[0])
 
     def test_prefer_file_keeps_an_account_until_it_runs_low(self):
         config = self.home / '.config/claude-rotate'

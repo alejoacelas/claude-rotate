@@ -2,6 +2,8 @@
 """Choose a native Claude Code profile once, then replace this process with Claude."""
 
 import fcntl
+import json
+import mmap
 import os
 import re
 import subprocess
@@ -9,8 +11,10 @@ import sys
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from pathlib import Path
 from uuid import UUID
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 # These select credentials, a non-default endpoint, or an already selected profile.
@@ -32,6 +36,12 @@ SUBCOMMANDS = {'agents', 'attach', 'auth', 'auto-mode', 'config', 'doctor', 'gat
 # unrelated percentages in the recommendations printed below the quota section.
 QUOTA_ROW = re.compile(r'^\s*(Current (?:week(?:\s*\([^)]+\))?|session))\s*:\s*'
                        r'(\d+(?:\.\d+)?)\s*%\s+used\b', re.I)
+RESET = re.compile(r'\bresets\s+(?P<date>[A-Za-z]{3} \d{1,2}|\d{1,2}/\d{1,2})'
+                   r'(?:,\s*| at )(?P<clock>\d{1,2}(?::\d{2})?\s*(?:am|pm)?)'
+                   r'(?:\s*\((?P<zone>[^)]+)\))?\s*$', re.I)
+SESSION_WINDOW = 'current session'
+WEEKLY_WINDOW = 'current week (all models)'
+FABLE_WINDOW = 'current week (fable)'
 
 
 class RoutingError(Exception):
@@ -98,7 +108,33 @@ def native_env(label, second):
     return env
 
 
-def headroom(output, include_fable):
+def parse_reset(line, now):
+    match = RESET.search(line)
+    if not match:
+        return None
+    try:
+        zone = ZoneInfo(match['zone']) if match['zone'] else None
+        year = datetime.fromtimestamp(now, zone).year
+        date = match['date']
+        date_format = '%d/%m' if '/' in date else '%b %d'
+        clock = match['clock'].lower().replace(' ', '')
+        clock_format = ('%I' if clock.endswith(('am', 'pm')) else '%H')
+        if ':' in clock:
+            clock_format += ':%M'
+        if clock.endswith(('am', 'pm')):
+            clock_format += '%p'
+        reset = datetime.strptime(f'{year} {date} {clock}', f'%Y {date_format} {clock_format}')
+        reset = reset.replace(tzinfo=zone)
+        if reset.timestamp() < now - 180 * 86400:
+            reset = reset.replace(year=year + 1)
+        elif reset.timestamp() > now + 180 * 86400:
+            reset = reset.replace(year=year - 1)
+        return reset.timestamp()
+    except (ValueError, ZoneInfoNotFoundError):
+        return None
+
+
+def read_windows(output, include_fable, now):
     limits = {}
     for line in output.splitlines():
         line = re.sub(r'\x1b\[[0-9;]*m', '', line)
@@ -110,15 +146,11 @@ def headroom(output, include_fable):
         label = row.group(1).lower()
         if label in limits or not 0 <= float(row.group(2)) <= 100:
             raise RoutingError('invalid or duplicate /usage row')
-        limits[label] = float(row.group(2))
-    required = ['current week (all models)']
-    if include_fable:
-        required.append('current week (fable)')
-    if 'current session' in limits:
-        required.append('current session')
+        limits[label] = (float(row.group(2)), parse_reset(line, now))
+    required = {WEEKLY_WINDOW, FABLE_WINDOW} if include_fable else {WEEKLY_WINDOW}
     if any(name not in limits for name in required):
         raise RoutingError('missing quota in /usage')
-    return 100 - max(limits[name] for name in required)
+    return {name: reading for name, reading in limits.items() if name in required or name == SESSION_WINDOW}
 
 
 def probe_usage(binary, label, second, include_fable):
@@ -137,13 +169,51 @@ def probe_usage(binary, label, second, include_fable):
                                    text=True, errors='replace', timeout=25)
         if probe.returncode:
             raise RoutingError('/usage exited unsuccessfully')
-        return headroom(probe.stdout, include_fable)
+        return read_windows(probe.stdout, include_fable, time.time())
     except subprocess.TimeoutExpired:
         raise RoutingError('/usage timed out') from None
 
 
 FRESH_SECONDS = 300      # Reuse a reading this recent without asking again.
 STALE_SECONDS = 6 * 3600  # Oldest reading that may stand in for a failed check.
+
+
+def reported_resets(profile, checked_at, include_fable):
+    """Find rejected quota events recorded by Claude, including BB SDK turns."""
+    kinds = {'five_hour', 'seven_day'}
+    if include_fable:
+        kinds.update({'seven_day_fable', 'seven_day_overage_included'})
+    for path in (profile / 'projects').glob('*/*.jsonl'):
+        try:
+            if path.stat().st_mtime < checked_at:
+                continue
+            with path.open('rb') as transcript, mmap.mmap(transcript.fileno(), 0, access=mmap.ACCESS_READ) as rows:
+                offset = rows.rfind(b'"quotaLimits"')
+                while offset != -1:
+                    start = rows.rfind(b'\n', 0, offset) + 1
+                    end = rows.find(b'\n', offset)
+                    raw = rows[start:end if end != -1 else len(rows)]
+                    offset = rows.rfind(b'"quotaLimits"', 0, start)
+                    try:
+                        row = json.loads(raw)
+                    except (ValueError, UnicodeError):
+                        continue
+                    if row.get('type') != 'assistant' or row.get('error') != 'rate_limit':
+                        continue
+                    quota = row.get('quotaLimits') or {}
+                    reset = quota.get('resetsAt')
+                    if (quota.get('status') != 'rejected' or quota.get('rateLimitType') not in kinds
+                            or not isinstance(reset, (int, float))):
+                        continue
+                    try:
+                        observed = datetime.fromisoformat(row['timestamp'].replace('Z', '+00:00')).timestamp()
+                    except (KeyError, ValueError):
+                        continue
+                    if checked_at <= observed < reset:
+                        yield reset
+        except (OSError, ValueError):
+            # Claude may still be opening a transcript or pruning it during a launch.
+            continue
 
 
 def read_usage(binary, label, second, include_fable):
@@ -155,13 +225,23 @@ def read_usage(binary, label, second, include_fable):
     state = Path.home() / '.local/state/claude-rotate'
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
     saved = state / f"usage-{label}-{'fable' if include_fable else 'other'}"
+    now = time.time()
     try:
-        value, when = (float(part) for part in saved.read_text().split())
-        age = time.time() - when
-    except (OSError, ValueError):
-        value, age = None, float('inf')
-    if 0 <= age < float(os.environ.get('CLAUDE_ROTATE_FRESH_SECONDS', FRESH_SECONDS)):
-        return value
+        cached = json.loads(saved.read_text())
+        limits, when = cached['limits'], cached['checked_at']
+        remaining = 100 - max(used for used, _ in limits.values())
+        age = now - when
+    except (OSError, ValueError, KeyError, TypeError):
+        limits, remaining, when, age = {}, None, now, float('inf')
+    profile = second if label == 'second' else Path.home() / '.claude'
+    has_recent_reading = 0 <= age < STALE_SECONDS
+    resets = list(reported_resets(profile, when, include_fable)) if has_recent_reading else []
+    if any(reset > now for reset in resets):
+        return 0
+    expired = resets or any(reset is not None and reset <= now for _, reset in limits.values())
+    cache_usable = has_recent_reading and not expired
+    if cache_usable and age < float(os.environ.get('CLAUDE_ROTATE_FRESH_SECONDS', FRESH_SECONDS)):
+        return remaining
     try:
         try:
             fresh = probe_usage(binary, label, second, include_fable)
@@ -169,15 +249,17 @@ def read_usage(binary, label, second, include_fable):
             time.sleep(2)
             fresh = probe_usage(binary, label, second, include_fable)
     except RoutingError as error:
-        if 0 <= age < STALE_SECONDS:
+        if cache_usable:
             print(f'claude-rotate: {label}: {error}; using the reading from '
                   f'{int(age // 60)} minutes ago', file=sys.stderr)
-            return value
+            return remaining
         raise
-    temporary = saved.with_suffix(f'.{os.getpid()}')
-    temporary.write_text(f'{fresh} {time.time()}\n')
-    temporary.replace(saved)
-    return fresh
+    with tempfile.NamedTemporaryFile(mode='w', dir=state, delete=False) as temporary:
+        json.dump({'limits': fresh, 'checked_at': now}, temporary)
+    Path(temporary.name).replace(saved)
+    if any(reset > time.time() for reset in reported_resets(profile, now, include_fable)):
+        return 0
+    return 100 - max(used for used, _ in fresh.values())
 
 
 def resume_owner(args, flags, profiles, default):
@@ -223,7 +305,7 @@ def select_auto(binary, args, second):
                 remaining[label] = probe.result()
             except RoutingError as error:
                 problems.append(f'{label}: {error}')
-    if problems:
+    if problems and not remaining:
         # Approved fallback: with no usage reading at all, start on primary and say
         # so, since a session that fails to open costs more than a suboptimal account.
         print('claude-rotate: ' + '; '.join(problems) + '; starting on primary', file=sys.stderr)
@@ -235,8 +317,12 @@ def select_auto(binary, args, second):
                  or (size_file.read_text().strip() if size_file.is_file() else '1'))
     if not 0 < size <= 100:
         raise RoutingError('second-size must be a positive ratio of second to primary allowance')
-    scores = {'primary': remaining['primary'] - reserve, 'second': remaining['second'] * size}
+    scores = {label: (value - reserve if label == 'primary' else value * size)
+              for label, value in remaining.items()}
     if max(scores.values()) <= 0:
+        if 'primary' not in remaining:
+            print('claude-rotate: ' + '; '.join(problems) + '; starting on primary', file=sys.stderr)
+            return 'primary'
         raise RoutingError('no eligible allowance remains after the primary reserve; check /usage for reset times')
     # A machine can prefer one account (the server prefers second, leaving primary
     # for the Mac) for as long as that account has more than 5% of its own allowance.
@@ -244,20 +330,23 @@ def select_auto(binary, args, second):
     preferred = prefer_file.read_text().strip() if prefer_file.is_file() else ''
     if preferred not in ('', 'primary', 'second'):
         raise RoutingError('prefer must contain primary or second')
-    if preferred and remaining[preferred] > 5 and scores[preferred] > 0:
-        return preferred
-    # Successive equal-capacity serial jobs alternate on this machine, even if
-    # Claude has not yet reflected the last launch in /usage.
-    state = Path.home() / '.local/state/claude-rotate'
-    state.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with (state / 'last-account').open('a+', encoding='utf-8') as previous:
-        fcntl.flock(previous, fcntl.LOCK_EX)
-        previous.seek(0)
-        last = previous.read().strip()
-        label = max(scores, key=lambda name: (scores[name], name != last, name == 'second'))
-        previous.seek(0)
-        previous.truncate()
-        previous.write(label + '\n')
+    if preferred and remaining.get(preferred, 0) > 5 and scores[preferred] > 0:
+        label = preferred
+    else:
+        # Successive equal-capacity serial jobs alternate on this machine, even if
+        # Claude has not yet reflected the last launch in /usage.
+        state = Path.home() / '.local/state/claude-rotate'
+        state.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with (state / 'last-account').open('a+', encoding='utf-8') as previous:
+            fcntl.flock(previous, fcntl.LOCK_EX)
+            previous.seek(0)
+            last = previous.read().strip()
+            label = max(scores, key=lambda name: (scores[name], name != last, name != 'primary', name))
+            previous.seek(0)
+            previous.truncate()
+            previous.write(label + '\n')
+    if problems:
+        print('claude-rotate: ' + '; '.join(problems) + f'; starting on {label}', file=sys.stderr)
     return label
 
 
