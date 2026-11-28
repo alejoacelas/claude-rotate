@@ -18,7 +18,7 @@ Rotation reads the plan from the account metadata Claude Code refreshes during `
 
 `claude --resume SESSION_ID` finds the account that owns a saved transcript on that machine. `claude --continue` looks for the most recent project transcript across the configured profiles. The native picker and Umi Next’s past-session list look in the primary history by default, so use the session ID for a secondary conversation.
 
-For new sessions using the configured Fable default, rotation first looks for an account with more than 10% of its Fable allowance left. If none has room, it starts on Opus when Opus has included allowance. In BB, the **Fable with Opus fallback** picker entry uses the native `fable` alias to opt in. BB passes a concrete model ID even for remembered choices, so the named Fable versions stay pinned. Terminal `--model` selections and resumed sessions keep their requested model.
+For new sessions using the configured Fable default, rotation first looks for an account with more than 10% of its Fable allowance left. If none has room, it starts on Opus when Opus has included allowance. In BB, the **Fable 5.2 alias** picker entry (`fable`) opts in. BB passes a concrete model ID even for remembered choices, so the named Fable versions stay pinned. Terminal `--model` selections and resumed sessions keep their requested model.
 
 ## Constraints that change the design
 
